@@ -14,11 +14,6 @@ on:
         required: false
         default: true
         type: boolean
-      bullseye:
-        description: 'Build Debian bullseye'
-        required: false
-        default: true
-        type: boolean
       amd64:
         description: 'Build amd64'
         required: false
@@ -75,19 +70,16 @@ jobs:
         env:
           TRIXIE: ${{ github.event_name != 'workflow_dispatch' || inputs.trixie }}
           BOOKWORM: ${{ github.event_name != 'workflow_dispatch' || inputs.bookworm }}
-          BULLSEYE: ${{ github.event_name != 'workflow_dispatch' || inputs.bullseye }}
         run: |
           versions=$(jq -nc \
             --argjson trixie "${TRIXIE}" \
             --argjson bookworm "${BOOKWORM}" \
-            --argjson bullseye "${BULLSEYE}" \
             '[
               {name: "trixie", enabled: $trixie},
-              {name: "bookworm", enabled: $bookworm},
-              {name: "bullseye", enabled: $bullseye}
+              {name: "bookworm", enabled: $bookworm}
             ] | map(select(.enabled) | .name)')
           if [ "$(jq 'length' <<<"${versions}")" -eq 0 ]; then
-            echo "::error::No Debian versions selected — enable at least one of trixie/bookworm/bullseye."
+            echo "::error::No Debian versions selected — enable at least one of trixie/bookworm."
             exit 1
           fi
           echo "versions=${versions}" >> "$GITHUB_OUTPUT"
