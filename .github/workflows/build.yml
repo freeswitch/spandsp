@@ -2,6 +2,9 @@ name: Build and Distribute
 
 on:
   pull_request:
+  push:
+    branches:
+      - master
   workflow_dispatch:
     inputs:
       trixie:
@@ -147,13 +150,13 @@ jobs:
       META_FILE_PATH_PREFIX: /var/www/spandsp/public/unstable/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}
       PLATFORM: ${{ matrix.platform.name }}
       TARGET_ARTIFACT_NAME: ${{ matrix.os }}-${{ matrix.version }}-${{ matrix.platform.name }}-public-unstable-artifact
-      UPLOAD_BUILD_ARTIFACTS: ${{ github.event_name == 'workflow_dispatch' && inputs.upload && github.repository == 'freeswitch/spandsp' }}
+      UPLOAD_BUILD_ARTIFACTS: ${{ github.repository == 'freeswitch/spandsp' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.upload)) }}
     secrets:
       GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
 
   deb-mirror:
     name: 'DEB-MIRROR'
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload && inputs.publish && github.repository == 'freeswitch/spandsp' }}
+    if: ${{ github.repository == 'freeswitch/spandsp' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.upload && inputs.publish)) }}
     needs:
       - prepare
       - deb
@@ -210,7 +213,7 @@ jobs:
 
   meta:
     name: 'Publish build data to meta-repo'
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload && inputs.publish && github.repository == 'freeswitch/spandsp' }}
+    if: ${{ github.repository == 'freeswitch/spandsp' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.upload && inputs.publish)) }}
     needs:
       - deb
       - deb-mirror
