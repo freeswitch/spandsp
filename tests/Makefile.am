@@ -154,6 +154,7 @@ noinst_PROGRAMS =   ademco_contactid_tests \
                     tone_detect_tests \
                     tone_generate_tests \
                     tsb85_tests \
+                    unaligned_tests \
                     v150_1_tests \
                     v17_tests \
                     v18_tests \
@@ -411,6 +412,9 @@ tone_generate_tests_LDADD = -L$(top_builddir)/spandsp-sim -lspandsp-sim $(BASE_L
 
 tsb85_tests_SOURCES = tsb85_tests.c fax_utils.c fax_tester.c
 tsb85_tests_LDADD = -L$(top_builddir)/spandsp-sim -lspandsp-sim $(BASE_LIBS)
+
+unaligned_tests_SOURCES = unaligned_tests.c
+unaligned_tests_LDADD = $(BASE_LIBS)
 
 v150_1_tests_SOURCES = v150_1_tests.c socket_dgram_harness.c pseudo_terminals.c
 v150_1_tests_LDADD = -L$(top_builddir)/spandsp-sim -lspandsp-sim $(BASE_LIBS)
