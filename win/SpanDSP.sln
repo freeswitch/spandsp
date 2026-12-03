@@ -30,6 +30,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "make_v34_convolutional_code
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "make_modem_godard_descriptor", "libs\win32\spandsp\make_modem_godard_descriptor.vcxproj", "{C8EA4AD3-3EDD-4DD1-9D63-4BE22585AA14}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "unaligned_tests", "libs\win32\spandsp\unaligned_tests.vcxproj", "{A479985F-53C7-4B65-A5C1-A29451B0FF3D}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		All|Win32 = All|Win32
@@ -304,6 +306,26 @@ Global
 		{C8EA4AD3-3EDD-4DD1-9D63-4BE22585AA14}.Release-static|Win32.Build.0 = All|Win32
 		{C8EA4AD3-3EDD-4DD1-9D63-4BE22585AA14}.Release-static|x64.ActiveCfg = All|Win32
 		{C8EA4AD3-3EDD-4DD1-9D63-4BE22585AA14}.Release-static|x64.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.All|Win32.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.All|Win32.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.All|x64.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.All|x64.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Debug|Win32.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Debug|Win32.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Debug|x64.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Debug|x64.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Debug-static|Win32.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Debug-static|Win32.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Debug-static|x64.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Debug-static|x64.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Release|Win32.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Release|Win32.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Release|x64.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Release|x64.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Release-static|Win32.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Release-static|Win32.Build.0 = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Release-static|x64.ActiveCfg = All|Win32
+		{A479985F-53C7-4B65-A5C1-A29451B0FF3D}.Release-static|x64.Build.0 = All|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
