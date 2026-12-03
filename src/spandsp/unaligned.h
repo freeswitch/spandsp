@@ -28,6 +28,22 @@
 #if !defined(_SPANDSP_UNALIGNED_H_)
 #define _SPANDSP_UNALIGNED_H_
 
+#if defined(_MSC_VER)  &&  !defined(__clang__)
+/* MSVC predefines neither the GCC byte order macros nor the GCC byte swap
+   builtins. Without them the byte order tests below compare 0 == 0, and the
+   network byte order functions silently skip the swap. Every MSVC target is
+   little endian. */
+#include <stdlib.h>
+#if !defined(__BYTE_ORDER__)
+#define __ORDER_LITTLE_ENDIAN__ 1234
+#define __ORDER_BIG_ENDIAN__ 4321
+#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__
+#endif
+#define __builtin_bswap16(x) _byteswap_ushort(x)
+#define __builtin_bswap32(x) _byteswap_ulong(x)
+#define __builtin_bswap64(x) _byteswap_uint64(x)
+#endif
+
 #if defined(__cplusplus)
 extern "C"
 {
