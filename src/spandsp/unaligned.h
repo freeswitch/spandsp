@@ -65,30 +65,6 @@ static __inline__ void put_unaligned_uint64(void *p, uint32_t datum)
 }
 /*- End of function --------------------------------------------------------*/
 
-static __inline__ uint64_t get_net_unaligned_uint64(const void *p)
-{
-    const struct __dealign_uint64 *pp = (const struct __dealign_uint64 *) p;
-
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    return pp->datum;
-#elif __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    return __builtin_bswap64(pp->datum);
-#endif
-}
-/*- End of function --------------------------------------------------------*/
-
-static __inline__ void put_net_unaligned_uint64(void *p, uint64_t datum)
-{
-    struct __dealign_uint64 *pp = (struct __dealign_uint64 *) p;
-
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    pp->datum = datum;
-#elif __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    pp->datum = __builtin_bswap64(datum);
-#endif
-}
-/*- End of function --------------------------------------------------------*/
-
 static __inline__ uint32_t get_unaligned_uint32(const void *p)
 {
     const struct __dealign_uint32 *pp = (const struct __dealign_uint32 *) p;
@@ -105,30 +81,6 @@ static __inline__ void put_unaligned_uint32(void *p, uint32_t datum)
 }
 /*- End of function --------------------------------------------------------*/
 
-static __inline__ uint32_t get_net_unaligned_uint32(const void *p)
-{
-    const struct __dealign_uint32 *pp = (const struct __dealign_uint32 *) p;
-
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    return pp->datum;
-#elif __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    return __builtin_bswap32(pp->datum);
-#endif
-}
-/*- End of function --------------------------------------------------------*/
-
-static __inline__ void put_net_unaligned_uint32(void *p, uint32_t datum)
-{
-    struct __dealign_uint32 *pp = (struct __dealign_uint32 *) p;
-
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    pp->datum = datum;
-#elif __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    pp->datum = __builtin_bswap32(datum);
-#endif
-}
-/*- End of function --------------------------------------------------------*/
-
 static __inline__ uint16_t get_unaligned_uint16(const void *p)
 {
     const struct __dealign_uint16 *pp = (const struct __dealign_uint16 *) p;
@@ -142,30 +94,6 @@ static __inline__ void put_unaligned_uint16(void *p, uint16_t datum)
     struct __dealign_uint16 *pp = (struct __dealign_uint16 *) p;
 
     pp->datum = datum;
-}
-/*- End of function --------------------------------------------------------*/
-
-static __inline__ uint16_t get_net_unaligned_uint16(const void *p)
-{
-    const struct __dealign_uint16 *pp = (const struct __dealign_uint16 *) p;
-
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    return pp->datum;
-#elif __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    return __builtin_bswap16(pp->datum);
-#endif
-}
-/*- End of function --------------------------------------------------------*/
-
-static __inline__ void put_net_unaligned_uint16(void *p, uint16_t datum)
-{
-    struct __dealign_uint16 *pp = (struct __dealign_uint16 *) p;
-
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    pp->datum = datum;
-#elif __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    pp->datum = __builtin_bswap16(datum);
-#endif
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -235,17 +163,66 @@ static __inline__ void put_unaligned_uint16(void *p, uint16_t datum)
 /* The generic case. Assume we can handle direct load/store. */
 #define get_unaligned_uint64(p) (*((uint64_t *) (p)))
 #define put_unaligned_uint64(p,d) do { uint64_t *__P = (p); *__P = d; } while(0)
-#define get_net_unaligned_uint64(p) (*((uint64_t *) (p)))
-#define put_net_unaligned_uint64(p,d) do { uint64_t *__P = (p); *__P = d; } while(0)
 #define get_unaligned_uint32(p) (*((uint32_t *) (p)))
 #define put_unaligned_uint32(p,d) do { uint32_t *__P = (p); *__P = d; } while(0)
-#define get_net_unaligned_uint32(p) (*((uint32_t *) (p)))
-#define put_net_unaligned_uint32(p,d) do { uint32_t *__P = (p); *__P = d; } while(0)
 #define get_unaligned_uint16(p) (*((uint16_t *) (p)))
 #define put_unaligned_uint16(p,d) do { uint16_t *__P = (p); *__P = d; } while(0)
-#define get_net_unaligned_uint16(p) (*((uint16_t *) (p)))
-#define put_net_unaligned_uint16(p,d) do { uint16_t *__P = (p); *__P = d; } while(0)
 #endif
+
+/* Network (big endian) byte order access. Building the value from single bytes
+   gives the same result whatever the host byte order is. */
+static __inline__ uint16_t get_net_unaligned_uint16(const void *p)
+{
+    const uint8_t *cp = (const uint8_t *) p;
+
+    return (uint16_t) ((cp[0] << 8) | cp[1]);
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ void put_net_unaligned_uint16(void *p, uint16_t datum)
+{
+    uint8_t *cp = (uint8_t *) p;
+
+    cp[0] = (uint8_t) (datum >> 8);
+    cp[1] = (uint8_t) datum;
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ uint32_t get_net_unaligned_uint32(const void *p)
+{
+    const uint8_t *cp = (const uint8_t *) p;
+
+    return ((uint32_t) cp[0] << 24) | ((uint32_t) cp[1] << 16) | ((uint32_t) cp[2] << 8) | cp[3];
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ void put_net_unaligned_uint32(void *p, uint32_t datum)
+{
+    uint8_t *cp = (uint8_t *) p;
+
+    cp[0] = (uint8_t) (datum >> 24);
+    cp[1] = (uint8_t) (datum >> 16);
+    cp[2] = (uint8_t) (datum >> 8);
+    cp[3] = (uint8_t) datum;
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ uint64_t get_net_unaligned_uint64(const void *p)
+{
+    const uint8_t *cp = (const uint8_t *) p;
+
+    return ((uint64_t) get_net_unaligned_uint32(cp) << 32) | get_net_unaligned_uint32(cp + 4);
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ void put_net_unaligned_uint64(void *p, uint64_t datum)
+{
+    uint8_t *cp = (uint8_t *) p;
+
+    put_net_unaligned_uint32(cp, (uint32_t) (datum >> 32));
+    put_net_unaligned_uint32(cp + 4, (uint32_t) datum);
+}
+/*- End of function --------------------------------------------------------*/
 
 #if defined(__cplusplus)
 }
