@@ -64,6 +64,7 @@ The T.31 and TSB85 parts are incomplete right now.
 
 #include <stdlib.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <string.h>
@@ -126,6 +127,9 @@ struct audio_buf_s
 {
     int16_t amp[SAMPLES_PER_CHUNK];
     int len;
+    /* Nothing arrived for this block: the receiver gets fax_rx_fillin(), as FreeSWITCH gives
+       it for a comfort noise frame (-j) */
+    bool fillin;
 };
 
 struct chain_element_s
@@ -175,6 +179,369 @@ bool test_local_interrupt = false;
 
 double when = 0.0;
 
+/* A clock offset between the two ends of an audio path, for -O. Each direction is
+   resampled with a windowed sinc interpolator, so one end's sample clock runs fast
+   compared to the other's. */
+#define CLOCK_SKEW_BUF_LEN      16384
+#define CLOCK_SKEW_TAPS         32
+
+typedef struct
+{
+    int16_t buf[CLOCK_SKEW_BUF_LEN];
+    /* Total samples written into buf */
+    int64_t in;
+    /* Read position, in samples since the start, with a fraction */
+    double pos;
+    double ratio;
+} clock_skew_t;
+
+/* One per chain element that sends audio. The two ends of each audio path get opposite offsets. */
+static clock_skew_t clock_skew[7];
+
+/* -j: packet path impairments on the audio a FAX terminal sends, in 20ms slots, as a
+   media path and FreeSWITCH reading without a jitter buffer hand it to the far modem.
+   A comma separated list of:
+       ccdrop=ms  when this terminal's V.34 control channel starts again (Sh), the slot
+                  that many ms later is lost: comfort noise in its place, no change of
+                  timing (a carrier dropping 20ms with a timestamp jump, as some networks do
+                  where the control channel restarts)
+       ccfs=ms    at the same point, a comfort noise slot is inserted, and the 3rd real slot
+                  after it is thrown away to catch up (FreeSWITCH, a late packet)
+       cng=P      in any slot, with P% chance, insert a comfort noise slot, and throw away
+                  the 1st to 5th real slot after it
+       drop=P     in any slot, with P% chance, the slot is lost (comfort noise in its place)
+       noise      comfort noise slots carry about -65dBm0 noise through fax_rx(), as a gateway
+                  upstream would. By default they are fax_rx_fillin() calls, as mod_spandsp
+                  makes for FreeSWITCH's comfort noise frames: no samples at all.
+                  (A gateway node fed by such a FAX gets zeros for those slots.)
+       tonedrop=ms  when this terminal starts its half duplex phase 2 tone after INFO0
+                  (FIRST_TONE), the slot that many ms later is lost, as ccdrop
+       tonefs=ms  at the same point, a slot is inserted and the 3rd real slot after it
+                  thrown away, as ccfs (a jitter buffer frame slip during the tone).
+                  Both fire once per call, on the first FIRST_TONE only. 20ms is a whole
+                  number of cycles of both tones and of 600 baud bits, so in steady tone
+                  only the gap (fill-in, or noise with "noise") is seen, not a phase step.
+       seed=N     random seed
+       at=N       only the FAX at chain position N (default: every FAX) */
+#define SLOT_LEN                160
+#define SLOT_FIFO_SLOTS         32
+
+typedef struct
+{
+    bool enabled;
+    int at;
+    int ccdrop_ms;
+    int ccfs_ms;
+    int tonedrop_ms;
+    int tonefs_ms;
+    int cng_pc;
+    int drop_pc;
+    bool noise;
+    unsigned int seed;
+} slot_impair_cfg_t;
+
+typedef struct
+{
+    int16_t fifo[SLOT_LEN*SLOT_FIFO_SLOTS];
+    bool fifo_fill[SLOT_FIFO_SLOTS];
+    int fifo_len;
+    /* Samples until a control channel restart event fires, or -1 */
+    int cc_lost_in;
+    int cc_fs_in;
+    /* Real slots until one is thrown away, or -1 */
+    int drop_in;
+    /* Catch-up drops still owed after that one */
+    int drops_owed;
+    int last_stage;
+    bool tone_hit;
+    unsigned int rng;
+    int inserted;
+    int dropped;
+    int lost;
+} slot_impair_t;
+
+static slot_impair_cfg_t slot_impair_cfg;
+static slot_impair_t slot_impair[7];
+
+static unsigned int slot_rand(slot_impair_t *p)
+{
+    p->rng = p->rng*1103515245 + 12345;
+    return (p->rng >> 16) & 0x7FFF;
+}
+
+static void slot_comfort_noise(slot_impair_t *p, int16_t amp[])
+{
+    int i;
+
+    /* About -65dBm0, as a comfort noise generator gives in a quiet gap */
+    for (i = 0;  i < SLOT_LEN;  i++)
+        amp[i] = (int16_t) ((int) (slot_rand(p) & 0x1F) - 16);
+    /*endfor*/
+}
+
+static void slot_impair_parse(const char *spec)
+{
+    char buf[200];
+    char *tok;
+    char *save;
+
+    memset(&slot_impair_cfg, 0, sizeof(slot_impair_cfg));
+    slot_impair_cfg.at = -1;
+    slot_impair_cfg.ccdrop_ms = -1;
+    slot_impair_cfg.ccfs_ms = -1;
+    slot_impair_cfg.tonedrop_ms = -1;
+    slot_impair_cfg.tonefs_ms = -1;
+    slot_impair_cfg.seed = 1;
+    slot_impair_cfg.enabled = true;
+    snprintf(buf, sizeof(buf), "%s", spec);
+    for (tok = strtok_r(buf, ",", &save);  tok;  tok = strtok_r(NULL, ",", &save))
+    {
+        if (strncmp(tok, "ccdrop=", 7) == 0)
+            slot_impair_cfg.ccdrop_ms = atoi(tok + 7);
+        else if (strcmp(tok, "ccdrop") == 0)
+            slot_impair_cfg.ccdrop_ms = 0;
+        else if (strncmp(tok, "ccfs=", 5) == 0)
+            slot_impair_cfg.ccfs_ms = atoi(tok + 5);
+        else if (strcmp(tok, "ccfs") == 0)
+            slot_impair_cfg.ccfs_ms = 0;
+        else if (strncmp(tok, "tonedrop=", 9) == 0)
+            slot_impair_cfg.tonedrop_ms = atoi(tok + 9);
+        else if (strncmp(tok, "tonefs=", 7) == 0)
+            slot_impair_cfg.tonefs_ms = atoi(tok + 7);
+        else if (strncmp(tok, "cng=", 4) == 0)
+            slot_impair_cfg.cng_pc = atoi(tok + 4);
+        else if (strncmp(tok, "drop=", 5) == 0)
+            slot_impair_cfg.drop_pc = atoi(tok + 5);
+        else if (strncmp(tok, "seed=", 5) == 0)
+            slot_impair_cfg.seed = (unsigned int) atoi(tok + 5);
+        else if (strcmp(tok, "noise") == 0)
+            slot_impair_cfg.noise = true;
+        else if (strncmp(tok, "at=", 3) == 0)
+            slot_impair_cfg.at = atoi(tok + 3);
+        else
+        {
+            fprintf(stderr, "Unknown -j item %s\n", tok);
+            exit(2);
+        }
+        /*endif*/
+    }
+    /*endfor*/
+}
+
+static void slot_impair_init(slot_impair_t *p, int i)
+{
+    memset(p, 0, sizeof(*p));
+    p->cc_lost_in = -1;
+    p->cc_fs_in = -1;
+    p->drop_in = -1;
+    p->last_stage = -1;
+    p->rng = slot_impair_cfg.seed*7919 + i;
+}
+
+static void slot_fifo_pop(slot_impair_t *p, int16_t amp[], bool *fill)
+{
+    if (amp)
+        memcpy(amp, p->fifo, SLOT_LEN*sizeof(int16_t));
+    /*endif*/
+    if (fill)
+        *fill = p->fifo_fill[0];
+    /*endif*/
+    p->fifo_len -= SLOT_LEN;
+    memmove(p->fifo, &p->fifo[SLOT_LEN], p->fifo_len*sizeof(int16_t));
+    memmove(p->fifo_fill, &p->fifo_fill[1], (SLOT_FIFO_SLOTS - 1)*sizeof(bool));
+}
+
+static void slot_catch_up(slot_impair_t *p, int n)
+{
+    /* Another late packet while a catch-up is pending: both are owed */
+    if (p->drop_in >= 0)
+        p->drops_owed++;
+    else
+        p->drop_in = n;
+    /*endif*/
+}
+
+/* amp must hold exactly SLOT_LEN samples. stage is the terminal's V.34 transmit stage, or -1.
+   Returns true if, in place of amp, the receiver should get a fill-in. */
+static bool slot_impair_process(slot_impair_t *p, int16_t amp[], int stage, int i)
+{
+    bool insert;
+    bool lost;
+    bool fill;
+
+    if (stage >= 0  &&  stage != p->last_stage)
+    {
+#if defined(SPANDSP_SUPPORT_V34)
+        if (stage == V34_TX_STAGE_HDX_SH)
+        {
+            if (slot_impair_cfg.ccdrop_ms >= 0)
+                p->cc_lost_in = slot_impair_cfg.ccdrop_ms*8;
+            /*endif*/
+            if (slot_impair_cfg.ccfs_ms >= 0)
+                p->cc_fs_in = slot_impair_cfg.ccfs_ms*8;
+            /*endif*/
+        }
+        else if (stage == V34_TX_STAGE_HDX_FIRST_TONE  &&  !p->tone_hit)
+        {
+            p->tone_hit = true;
+            if (slot_impair_cfg.tonedrop_ms >= 0)
+                p->cc_lost_in = slot_impair_cfg.tonedrop_ms*8;
+            /*endif*/
+            if (slot_impair_cfg.tonefs_ms >= 0)
+                p->cc_fs_in = slot_impair_cfg.tonefs_ms*8;
+            /*endif*/
+        }
+        /*endif*/
+#endif
+        p->last_stage = stage;
+    }
+    /*endif*/
+    lost = false;
+    insert = false;
+    if (p->cc_lost_in >= 0  &&  (p->cc_lost_in -= SLOT_LEN) < 0)
+    {
+        lost = true;
+        p->cc_lost_in = -1;
+    }
+    /*endif*/
+    if (p->cc_fs_in >= 0  &&  (p->cc_fs_in -= SLOT_LEN) < 0)
+    {
+        insert = true;
+        p->cc_fs_in = -1;
+        slot_catch_up(p, 3);
+    }
+    /*endif*/
+    if (slot_impair_cfg.drop_pc  &&  (int) (slot_rand(p)%100) < slot_impair_cfg.drop_pc)
+        lost = true;
+    /*endif*/
+    if (slot_impair_cfg.cng_pc  &&  !insert  &&  (int) (slot_rand(p)%100) < slot_impair_cfg.cng_pc)
+    {
+        insert = true;
+        slot_catch_up(p, 1 + slot_rand(p)%5);
+    }
+    /*endif*/
+    /* The real slot joins the queue, lost or not */
+    if (p->fifo_len + SLOT_LEN <= SLOT_LEN*SLOT_FIFO_SLOTS)
+    {
+        p->fifo_fill[p->fifo_len/SLOT_LEN] = false;
+        if (lost)
+        {
+            if (slot_impair_cfg.noise)
+                slot_comfort_noise(p, &p->fifo[p->fifo_len]);
+            else
+                p->fifo_fill[p->fifo_len/SLOT_LEN] = true;
+            /*endif*/
+            p->lost++;
+            printf("Impairment at %d: a slot lost\n", i);
+        }
+        else
+        {
+            memcpy(&p->fifo[p->fifo_len], amp, SLOT_LEN*sizeof(int16_t));
+        }
+        /*endif*/
+        p->fifo_len += SLOT_LEN;
+    }
+    else
+    {
+        printf("Impairment at %d: queue full, a slot thrown away\n", i);
+    }
+    /*endif*/
+    if (insert)
+    {
+        /* The packet is late: comfort noise now, and everything after it comes later */
+        p->inserted++;
+        printf("Impairment at %d: comfort noise slot inserted\n", i);
+        if (slot_impair_cfg.noise)
+        {
+            slot_comfort_noise(p, amp);
+            return false;
+        }
+        /*endif*/
+        return true;
+    }
+    /*endif*/
+    slot_fifo_pop(p, amp, &fill);
+    if (p->drop_in >= 0  &&  --p->drop_in < 0)
+    {
+        if (p->fifo_len >= SLOT_LEN)
+        {
+            /* Catch up: a real slot is thrown away */
+            slot_fifo_pop(p, NULL, NULL);
+            p->dropped++;
+            printf("Impairment at %d: a slot thrown away to catch up\n", i);
+        }
+        /*endif*/
+        if (p->drops_owed > 0)
+        {
+            p->drops_owed--;
+            p->drop_in = 1;
+        }
+        /*endif*/
+    }
+    /*endif*/
+    return fill;
+}
+
+static void clock_skew_init(clock_skew_t *c, double ppm)
+{
+    memset(c, 0, sizeof(*c));
+    c->ratio = 1.0 + ppm*1.0e-6;
+    /* Start 100ms behind the writer. At 100ppm that leaves room for 20 minutes
+       of drift either way, without adding a lot of delay to the audio path. */
+    c->in = CLOCK_SKEW_TAPS + 800;
+    c->pos = CLOCK_SKEW_TAPS;
+}
+
+static void clock_skew_process(clock_skew_t *c, int16_t amp[], int len)
+{
+    int i;
+    int k;
+    int64_t base;
+    double frac;
+    double x;
+    double w;
+    double sum;
+
+    for (i = 0;  i < len;  i++)
+        c->buf[(c->in + i) & (CLOCK_SKEW_BUF_LEN - 1)] = amp[i];
+    /*endfor*/
+    c->in += len;
+    for (i = 0;  i < len;  i++)
+    {
+        base = (int64_t) floor(c->pos);
+        frac = c->pos - base;
+        sum = 0.0;
+        for (k = -CLOCK_SKEW_TAPS/2 + 1;  k <= CLOCK_SKEW_TAPS/2;  k++)
+        {
+            x = k - frac;
+            w = 0.42 + 0.5*cos(M_PI*x/(CLOCK_SKEW_TAPS/2)) + 0.08*cos(2.0*M_PI*x/(CLOCK_SKEW_TAPS/2));
+            sum += ((fabs(x) < 1.0e-9)  ?  1.0  :  sin(M_PI*x)/(M_PI*x))*w*c->buf[(base + k) & (CLOCK_SKEW_BUF_LEN - 1)];
+        }
+        /*endfor*/
+        if (sum > 32767.0)
+            sum = 32767.0;
+        else if (sum < -32768.0)
+            sum = -32768.0;
+        /*endif*/
+        amp[i] = (int16_t) lrint(sum);
+        c->pos += c->ratio;
+    }
+    /*endfor*/
+}
+
+static void log_v34_rates(int i, const char *tag)
+{
+    int data_rate;
+    int control_rate;
+    bool used;
+
+    if (chain[i].node.fax_state == NULL)
+        return;
+    used = fax_get_v34_rates(chain[i].node.fax_state, &data_rate, &control_rate);
+    printf("%s: V.34 used %s, data rate %d, control rate %d\n", tag, (used)  ?  "yes"  :  "no", data_rate, control_rate);
+}
+/*- End of function --------------------------------------------------------*/
+
 static int phase_b_handler(void *user_data, int result)
 {
     int i;
@@ -194,6 +561,7 @@ static int phase_b_handler(void *user_data, int result)
     snprintf(tag, sizeof(tag), "%c: Phase B", ch);
     printf("%c: Phase B handler - (0x%X) %s\n", ch, result, t30_frametype(result));
     fax_log_rx_parameters(s, tag);
+    log_v34_rates(i, tag);
     status = T30_ERR_OK;
 
     if ((u = t30_get_rx_ident(s)))
@@ -441,6 +809,7 @@ static void phase_e_handler(void *user_data, int result)
     fax_log_final_transfer_statistics(s, tag);
     fax_log_tx_parameters(s, tag);
     fax_log_rx_parameters(s, tag);
+    log_v34_rates(i, tag);
     t30_get_transfer_statistics(s, &t);
     chain[i].succeeded = (result == T30_ERR_OK);
     chain[i].phase_e_reached = true;
@@ -657,6 +1026,7 @@ int main(int argc, char *argv[])
     int xml_step;
     char buf[132 + 1];
     int line_model_no;
+    double clock_offset_ppm;
     int channel_codec;
     int rbs_pattern;
 #if defined(ENABLE_GUI)
@@ -695,6 +1065,7 @@ int main(int argc, char *argv[])
     allowed_bilevel_resolutions[1] = 0;
     allowed = 0;
     line_model_no = 0;
+    clock_offset_ppm = 0.0;
     channel_codec = MUNGE_CODEC_NONE;
     rbs_pattern = 0;
     colour_enabled = false;
@@ -704,7 +1075,7 @@ int main(int argc, char *argv[])
     xml_test_name[0] = "MRGN01";
     xml_test_name[1] = "MRGN01";
     xml_step = 0;
-    while ((opt = getopt(argc, argv, "7b:c:Cd:D:efFgH:i:Ilm:M:n:p:Ps:S:tT:u:v:x:X:z:")) != -1)
+    while ((opt = getopt(argc, argv, "7b:c:Cd:D:efFgH:i:Ij:lm:M:n:O:p:Ps:S:tT:u:v:x:X:z:")) != -1)
     {
         switch (opt)
         {
@@ -754,6 +1125,9 @@ int main(int argc, char *argv[])
         case 'I':
             t38_simulate_incrementing_repeats = true;
             break;
+        case 'j':
+            slot_impair_parse(optarg);
+            break;
         case 'l':
             log_audio = true;
             break;
@@ -765,6 +1139,10 @@ int main(int argc, char *argv[])
             break;
         case 'n':
             noise_level = atoi(optarg);
+            break;
+        case 'O':
+            /* Clock offset between the two ends, in ppm */
+            clock_offset_ppm = atof(optarg);
             break;
         case 'p':
             /*
@@ -906,6 +1284,12 @@ int main(int argc, char *argv[])
     /*endif*/
 
     printf("Using T.38 version %d\n", t38_version);
+    for (i = 0;  i < 7;  i++)
+    {
+        clock_skew_init(&clock_skew[i], 0.0);
+        slot_impair_init(&slot_impair[i], i);
+    }
+    /*endfor*/
     if (use_ecm)
         printf("Using ECM\n");
     /*endif*/
@@ -1154,6 +1538,22 @@ int main(int argc, char *argv[])
             exit(2);
         }
         /*endif*/
+    }
+    /*endfor*/
+
+    /* -O: offset the sample clock at the two ends of every audio path in opposite directions */
+    for (i = 0;  i < chain_elements;  i++)
+    {
+        for (j = 0;  j < chain_elements;  j++)
+        {
+            if (j != i  &&  chain[i].path.audio_in_buf == &chain[j].audio_buf[0])
+            {
+                clock_skew_init(&clock_skew[i], (i < j)  ?  clock_offset_ppm  :  -clock_offset_ppm);
+                break;
+            }
+            /*endif*/
+        }
+        /*endfor*/
     }
     /*endfor*/
 
@@ -1445,10 +1845,23 @@ int main(int argc, char *argv[])
                     /*endfor*/
                 }
                 /*endif*/
-                fax_rx(chain[i].node.fax_state, chain[i].path.audio_in_buf->amp, chain[i].path.audio_in_buf->len);
+                if (chain[i].path.audio_in_buf->fillin)
+                {
+                    /* As mod_spandsp does for a comfort noise frame from FreeSWITCH */
+                    fax_rx_fillin(chain[i].node.fax_state, chain[i].path.audio_in_buf->len);
+                    chain[i].path.audio_in_buf->fillin = false;
+                }
+                else
+                {
+                    fax_rx(chain[i].node.fax_state, chain[i].path.audio_in_buf->amp, chain[i].path.audio_in_buf->len);
+                }
+                /*endif*/
                 if (!t30_call_active(chain[i].t30_state))
                 {
                     chain[i].completed = true;
+                    /* A finished FAX sends nothing more, rather than its last block over and over */
+                    vec_zeroi16(chain[i].path.audio_out_buf->amp, SAMPLES_PER_CHUNK);
+                    chain[i].path.audio_out_buf->len = SAMPLES_PER_CHUNK;
                     continue;
                 }
                 /*endif*/
@@ -1464,6 +1877,41 @@ int main(int argc, char *argv[])
                         vec_zeroi16(&chain[i].path.audio_out_buf->amp[chain[i].path.audio_out_buf->len], SAMPLES_PER_CHUNK - chain[i].path.audio_out_buf->len);
                         chain[i].path.audio_out_buf->len = SAMPLES_PER_CHUNK;
                     }
+                    /*endif*/
+                }
+                /*endif*/
+                if (clock_offset_ppm != 0.0)
+                {
+                    /* Make sure there is a full block to resample */
+                    if (chain[i].path.audio_out_buf->len < SAMPLES_PER_CHUNK)
+                    {
+                        vec_zeroi16(&chain[i].path.audio_out_buf->amp[chain[i].path.audio_out_buf->len], SAMPLES_PER_CHUNK - chain[i].path.audio_out_buf->len);
+                        chain[i].path.audio_out_buf->len = SAMPLES_PER_CHUNK;
+                    }
+                    /*endif*/
+                    clock_skew_process(&clock_skew[i], chain[i].path.audio_out_buf->amp, chain[i].path.audio_out_buf->len);
+                }
+                /*endif*/
+                if (slot_impair_cfg.enabled  &&  (slot_impair_cfg.at < 0  ||  slot_impair_cfg.at == i))
+                {
+                    int stage;
+
+                    if (chain[i].path.audio_out_buf->len < SLOT_LEN)
+                    {
+                        vec_zeroi16(&chain[i].path.audio_out_buf->amp[chain[i].path.audio_out_buf->len], SLOT_LEN - chain[i].path.audio_out_buf->len);
+                        chain[i].path.audio_out_buf->len = SLOT_LEN;
+                    }
+                    /*endif*/
+                    stage = -1;
+#if defined(SPANDSP_SUPPORT_V34)
+                    /* 3 is FAX_V34_ACTIVE, private to fax.c */
+                    if (chain[i].node.fax_state->v34_phase == 3)
+                        stage = chain[i].node.fax_state->modems.fast_modems.v34.tx.stage;
+                    /*endif*/
+#endif
+                    chain[i].path.audio_out_buf->fillin = slot_impair_process(&slot_impair[i], chain[i].path.audio_out_buf->amp, stage, i);
+                    if (chain[i].path.audio_out_buf->fillin)
+                        vec_zeroi16(chain[i].path.audio_out_buf->amp, chain[i].path.audio_out_buf->len);
                     /*endif*/
                 }
                 /*endif*/
@@ -1607,7 +2055,7 @@ int main(int argc, char *argv[])
                 }
                 /*endif*/
                 chain[i].path.audio_out_buf->len = t38_gateway_tx(chain[i].node.t38_gateway_state, chain[i].path.audio_out_buf->amp, SAMPLES_PER_CHUNK);
-                if (!use_transmit_on_idle)
+                if (!use_transmit_on_idle  ||  clock_offset_ppm != 0.0)
                 {
                     if (chain[i].path.audio_out_buf->len < SAMPLES_PER_CHUNK)
                     {
@@ -1615,6 +2063,17 @@ int main(int argc, char *argv[])
                         chain[i].path.audio_out_buf->len = SAMPLES_PER_CHUNK;
                     }
                     /*endif*/
+                }
+                /*endif*/
+                if (clock_offset_ppm != 0.0)
+                    clock_skew_process(&clock_skew[i], chain[i].path.audio_out_buf->amp, chain[i].path.audio_out_buf->len);
+                /*endif*/
+                /* The gateways audio output gets the same line noise as a FAX terminals */
+                if (chain[i].awgn_state)
+                {
+                    for (j = 0;  j < chain[i].path.audio_out_buf->len;  j++)
+                        chain[i].path.audio_out_buf->amp[j] = ((int16_t) (chain[i].path.audio_out_buf->amp[j]*signal_scaling)) + awgn(chain[i].awgn_state);
+                    /*endfor*/
                 }
                 /*endif*/
                 if (feedback_audio)
@@ -1744,6 +2203,15 @@ int main(int argc, char *argv[])
             fax_free(chain[i].node.fax_state);
             break;
         case T38_FAX:
+            {
+                int pri_tx;
+                int pri_rx;
+                int far_rate;
+                int active;
+
+                active = t38_terminal_get_v34_stats(chain[i].node.t38_state, &pri_tx, &pri_rx, &far_rate);
+                printf("%c: T.38 terminal V.34 %s, primary channel packets sent %d, received %d, far rate %d\n", 'A' + i, (active)  ?  "yes"  :  "no", pri_tx, pri_rx, far_rate);
+            }
             t38_terminal_free(chain[i].node.t38_state);
             break;
         case TSB85_AUDIO_FAX:

@@ -756,7 +756,14 @@ static int fax_calls_v8_tests(SNDFILE *outhandle)
     modem_connect_tones_rx_free(fax_caller_rx);
     v8_free(v8_answerer);
 
+#if defined(SPANDSP_SUPPORT_V34)
+    /* The answerer reports CNG, but keeps sending ANSam/ and listening for CM, as a V.34
+       FAX machine sends CNG until it hears ANSam (T.30 Annex F). So the FAX caller should
+       hear ANSam/ too. */
+    if (negotiations_ok != 2)
+#else
     if (negotiations_ok != 1)
+#endif
     {
         printf("Tests failed.\n");
         exit(2);

@@ -202,6 +202,14 @@ SPAN_DECLARE(int) v8_tx(v8_state_t *s, int16_t *amp, int max_len);
 */
 SPAN_DECLARE(int) v8_decode_rx(v8_state_t *s, const int16_t *amp, int len);
 
+/*! \brief Calling side answer tone handling. Call after v8_restart().
+    \param s The V.8 context.
+    \param fast True to recognise ANSam from its AM after about 400ms (200ms of steady tone,
+           then 200ms of AM), and use the minimum Te of 0.5s.
+    \param cm_on_ans True to send CM after plain ANS too. V.8 says CM follows ANSam only, so this
+           is for callers that fall back cleanly when the far end answers with DIS instead. */
+SPAN_DECLARE(void) v8_set_fast_answer_tone(v8_state_t *s, bool fast, bool cm_on_ans);
+
 /*! Process a block of received V.8 audio samples.
     \brief Process a block of received V.8 audio samples.
     \param s The V.8 context.

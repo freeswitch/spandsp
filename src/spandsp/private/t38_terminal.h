@@ -95,6 +95,21 @@ typedef struct
     span_sample_timer_t timeout_tx_samples;
     /*! \brief The current receive timeout. */
     span_sample_timer_t timeout_rx_samples;
+
+    /*! \brief Where V.8 and V.34 half-duplex over T.38 version 3 has got to (T38_V34_xxx) */
+    int v34_state;
+    /*! \brief True if we are the V.34 source, which sends the image */
+    bool v34_source;
+    /*! \brief Our V.34 primary channel rate, in bits/s */
+    int v34_rate;
+    /*! \brief The far end's V.34 primary channel rate, from v34-pri-rate, in bits/s. 0 if unknown. */
+    int v34_far_rate;
+    /*! \brief The V.34 channel indicator we last sent (control or primary channel), or -1 */
+    int v34_tx_channel;
+    /*! \brief Counts of V.34 T.38 messages, for tests and statistics */
+    int v34_pri_packets_tx;
+    int v34_pri_packets_rx;
+    int v34_v8_messages_tx;
 } t38_terminal_front_end_state_t;
 
 /*!

@@ -75,6 +75,13 @@ extern "C"
 {
 #endif
 
+/*! Get the size of the t38_gateway_state_t as this library was built. A program that allocates
+    the structure itself (with SPANDSP_EXPOSE_INTERNAL_STRUCTURES, e.g. FreeSWITCH's
+    mod_spandsp) must check this against its own sizeof() before using the library: a
+    library built from newer private headers would otherwise overrun the allocation.
+    \return The size in bytes. */
+SPAN_DECLARE(size_t) t38_gateway_state_size(void);
+
 /*! \brief Initialise a gateway mode T.38 context.
     \param s The T.38 context.
     \param tx_packet_handler A callback routine to encapsulate and transmit T.38 packets.
