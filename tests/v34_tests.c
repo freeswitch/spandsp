@@ -503,7 +503,7 @@ static void hdx_cycle_step(void)
 }
 /*- End of function --------------------------------------------------------*/
 
-static void hdx_report(void)
+static bool hdx_report(void)
 {
     int p;
     int src;
@@ -511,7 +511,7 @@ static void hdx_report(void)
     int missing;
 
     if (hdx_cycles <= 0)
-        return;
+        return true;
     /*endif*/
     src = (v34_caller.half_duplex_source == V34_HALF_DUPLEX_SOURCE)  ?  0  :  1;
     missing = 0;
@@ -537,6 +537,7 @@ static void hdx_report(void)
            missing,
            hdx_rx_out_of_order,
            hdx_rx_bad);
+    return (missing == 0  &&  hdx_rx_out_of_order == 0  &&  hdx_rx_bad == 0);
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -1330,7 +1331,13 @@ int main(int argc, char *argv[])
     /* prbs[0] is sent by the caller and checked by the answerer, and prbs[1] the reverse */
     printf("Data caller->answerer: %d bits sent, %d bits checked, %d errors\n", prbs[0].tx_bits, prbs[0].rx_bits, prbs[0].rx_errors);
     printf("Data answerer->caller: %d bits sent, %d bits checked, %d errors\n", prbs[1].tx_bits, prbs[1].rx_bits, prbs[1].rx_errors);
-    hdx_report();
+    if (!hdx_report())
+    {
+        printf("Tests failed.\n");
+        exit(2);
+    }
+    /*endif*/
+    printf("Tests passed.\n");
     return 0;
 }
 /*- End of function --------------------------------------------------------*/

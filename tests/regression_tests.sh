@@ -705,6 +705,23 @@ echo v29_tests completed OK
 #echo v32bis_tests completed OK
 echo v32bis_tests not enabled
 
+if [ -x ./v34_tests ]
+then
+    for OPTS in "-4" "-h -C 2" "-h -C 2 -r" "-h -C 2 -T"
+    do
+        ./v34_tests ${OPTS} >$STDOUT_DEST 2>$STDERR_DEST
+        RETVAL=$?
+        if [ $RETVAL != 0 ]
+        then
+            echo v34_tests ${OPTS} failed!
+            exit $RETVAL
+        fi
+    done
+    echo v34_tests completed OK
+else
+    echo v34_tests not enabled
+fi
+
 ./v42_tests >$STDOUT_DEST 2>$STDERR_DEST
 RETVAL=$?
 if [ $RETVAL != 0 ]
