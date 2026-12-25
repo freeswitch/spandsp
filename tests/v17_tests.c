@@ -341,6 +341,7 @@ int main(int argc, char *argv[])
     int line_model_no;
     int channel_codec;
     int rbs_pattern;
+    int carrier_phase;
     int opt;
     bool tep;
     bool log_audio;
@@ -348,6 +349,7 @@ int main(int argc, char *argv[])
 
     channel_codec = MUNGE_CODEC_NONE;
     rbs_pattern = 0;
+    carrier_phase = -1;
     test_bps = 14400;
     tep = false;
     line_model_no = 0;
@@ -357,7 +359,7 @@ int main(int argc, char *argv[])
     signal_level = -13;
     bits_per_test = 50000;
     log_audio = false;
-    while ((opt = getopt(argc, argv, "b:B:c:d:glm:n:r:s:t")) != -1)
+    while ((opt = getopt(argc, argv, "b:B:c:d:glm:n:p:r:s:t")) != -1)
     {
         switch (opt)
         {
@@ -404,6 +406,17 @@ int main(int argc, char *argv[])
             break;
         case 'n':
             noise_level = atoi(optarg);
+            break;
+        case 'p':
+            /* Starting carrier phase, in degrees, for every transmission. The phase
+               of the received A and B points in the short train depends on this. */
+            carrier_phase = atoi(optarg);
+            if (carrier_phase < 0  ||  carrier_phase >= 360)
+            {
+                fprintf(stderr, "Invalid carrier phase specified\n");
+                exit(2);
+            }
+            /*endif*/
             break;
         case 'r':
             rbs_pattern = atoi(optarg);
@@ -464,6 +477,9 @@ int main(int argc, char *argv[])
         /* Move the carrier off a bit */
         tx->carrier_phase_rate = dds_phase_ratef(1792.0f);
         tx->carrier_phase = 0x40000000;
+        if (carrier_phase >= 0)
+            tx->carrier_phase = DDS_PHASE((float) carrier_phase);
+        /*endif*/
 #endif
 
         bert_init(&bert, bits_per_test, BERT_PATTERN_ITU_O152_11, test_bps, 20);
@@ -558,6 +574,11 @@ int main(int argc, char *argv[])
                 rx->agc_scaling_save *= 1.122f;
 #endif
                 v17_tx_restart(tx, test_bps, tep, true);
+#if defined(SPANDSP_EXPOSE_INTERNAL_STRUCTURES)
+                if (carrier_phase >= 0)
+                    tx->carrier_phase = DDS_PHASE((float) carrier_phase);
+                /*endif*/
+#endif
                 v17_tx_power(tx, signal_level);
                 v17_rx_restart(rx, test_bps, true);
                 //rx.eq_put_step = rand()%(192*10/3);
