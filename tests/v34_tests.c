@@ -76,6 +76,9 @@ int rx_bits = 0;
 int rx_bad_bits = 0;
 
 char *decode_test_file = NULL;
+/* Sample count of a replay, for the times in its HDLC frame reports */
+int replay_now = -1;
+
 int use_gui = false;
 
 static const int valid_bit_rates[] =
@@ -166,42 +169,44 @@ static void v8_handler(void *user_data, v8_parms_t *result)
     /*endswitch*/
 
     printf("  Modem connect tone '%s' (%d)\n", modem_connect_tone_to_str(result->modem_connect_tone), result->modem_connect_tone);
-    printf("  Call function '%s' (%d)\n", v8_call_function_to_str(result->call_function), result->call_function);
-    printf("  Far end modulations 0x%X\n", result->modulations);
-    printf("  Protocol '%s' (%d)\n", v8_protocol_to_str(result->protocol), result->protocol);
-    printf("  PSTN access '%s' (%d)\n", v8_pstn_access_to_str(result->pstn_access), result->pstn_access);
-    printf("  PCM modem availability '%s' (%d)\n", v8_pcm_modem_availability_to_str(result->pcm_modem_availability), result->pcm_modem_availability);
-    if (result->t66 >= 0)
-        printf("  T.66 '%s' (%d)\n", v8_t66_to_str(result->t66), result->t66);
+    printf("  Call function '%s' (%d)\n", v8_call_function_to_str(result->jm_cm.call_function), result->jm_cm.call_function);
+    printf("  Far end modulations 0x%X\n", result->jm_cm.modulations);
+    printf("  Protocol '%s' (%d)\n", v8_protocol_to_str(result->jm_cm.protocols), result->jm_cm.protocols);
+    printf("  PSTN access '%s' (%d)\n", v8_pstn_access_to_str(result->jm_cm.pstn_access), result->jm_cm.pstn_access);
+    printf("  PCM modem availability '%s' (%d)\n", v8_pcm_modem_availability_to_str(result->jm_cm.pcm_modem_availability), result->jm_cm.pcm_modem_availability);
+    if (result->jm_cm.t66 >= 0)
+        printf("  T.66 '%s' (%d)\n", v8_t66_to_str(result->jm_cm.t66), result->jm_cm.t66);
     /*endif*/
-    if (result->nsf >= 0)
-        printf("  NSF %d\n", result->nsf);
+    if (result->jm_cm.nsf >= 0)
+        printf("  NSF %d\n", result->jm_cm.nsf);
     /*endif*/
 
     switch (result->status)
     {
     case V8_STATUS_V8_OFFERED:
         /* Edit the result information appropriately */
-        result->modulations &= (V8_MOD_V21
+        result->jm_cm.modulations &= (V8_MOD_V21
                               | V8_MOD_V27TER
                               | V8_MOD_V29
                               | V8_MOD_V17
                               | V8_MOD_V34HDX);
         break;
     case V8_STATUS_V8_CALL:
-        switch (result->call_function)
+        switch (result->jm_cm.call_function)
         {
         case V8_CALL_T30_TX:
+            /* The calling terminal will send, so it is the source modem (V.34/12) */
             v34_restart(s, test_baud_rate, test_bps, false);
-            v34_half_duplex_change_mode(s, V34_HALF_DUPLEX_SOURCE);
+            v34_half_duplex_change_mode(s, (s->calling_party)  ?  V34_HALF_DUPLEX_SOURCE  :  V34_HALF_DUPLEX_RECIPIENT);
             break;
         case V8_CALL_T30_RX:
+            /* The calling terminal will receive, so the answering one is the source modem */
             v34_restart(s, test_baud_rate, test_bps, false);
-            v34_half_duplex_change_mode(s, V34_HALF_DUPLEX_RECIPIENT);
+            v34_half_duplex_change_mode(s, (s->calling_party)  ?  V34_HALF_DUPLEX_RECIPIENT  :  V34_HALF_DUPLEX_SOURCE);
             break;
         case V8_CALL_V_SERIES:
             v34_restart(s, test_baud_rate, test_bps, true);
-            if (result->protocol == V8_PROTOCOL_NONE)
+            if (result->jm_cm.protocols == V8_PROTOCOL_NONE)
             {
                 //negotiations_ok++;
             }
@@ -219,6 +224,9 @@ static void hdlc_handler(void *user_data, const uint8_t *buf, int len, int ok)
 {
     int i;
 
+    if (replay_now >= 0)
+        printf("%.3fs ", (float) replay_now/SAMPLE_RATE);
+    /*endif*/
     printf("OK %d, len %d\n", ok, len);
     if (len > 0)
     {
@@ -240,7 +248,13 @@ static void v34_decode_putbit(void *user_data, int bit)
     if (bit < 0)
     {
         /* Special conditions */
+        if (replay_now >= 0)
+            printf("%.3fs ", (float) replay_now/SAMPLE_RATE);
+        /*endif*/
         printf("V.34 rx status is %s (%d)\n", signal_status_to_str(bit), bit);
+        if (!first)
+            hdlc_rx_put_bit(&hdlc_rx, bit);
+        /*endif*/
         return;
     }
     /*endif*/
@@ -252,6 +266,277 @@ static void v34_decode_putbit(void *user_data, int bit)
     }
     /*endif*/
     hdlc_rx_put_bit(&hdlc_rx, bit);
+}
+/*- End of function --------------------------------------------------------*/
+
+/* A PRBS (1 + x^-18 + x^-23, the same polynomial as the V.34 scrambler, but this is a
+   separate generator) per direction. The checker is self synchronising: it predicts each
+   bit from the last 23 bits it received, so a bit error shows as 3 errors. Index 0 is the
+   caller's transmit direction, and 1 the answerer's. */
+typedef struct
+{
+    uint32_t tx_reg;
+    uint32_t rx_reg;
+    int rx_count;
+    int rx_bits;
+    int rx_errors;
+    int tx_bits;
+} prbs_state_t;
+
+static prbs_state_t prbs[2] =
+{
+    {.tx_reg = 0x12345},
+    {.tx_reg = 0x54321}
+};
+
+static int prbs_index(void *user_data)
+{
+    return (user_data == (void *) &v34_caller)  ?  0  :  1;
+}
+/*- End of function --------------------------------------------------------*/
+
+static int prbs_get_bit(prbs_state_t *p)
+{
+    int bit;
+
+    bit = ((p->tx_reg >> 17) ^ (p->tx_reg >> 22)) & 1;
+    p->tx_reg = (p->tx_reg << 1) | bit;
+    p->tx_bits++;
+    return bit;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void prbs_put_bit(prbs_state_t *p, int bit)
+{
+    int expected;
+
+    expected = ((p->rx_reg >> 17) ^ (p->rx_reg >> 22)) & 1;
+    p->rx_reg = (p->rx_reg << 1) | bit;
+    /* Allow 23 bits for the checker to synchronise */
+    if (++p->rx_count > 23)
+    {
+        p->rx_bits++;
+        if (bit != expected)
+            p->rx_errors++;
+        /*endif*/
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+/* The half-duplex cycle test (V34_HDX_CYCLES=n). The modems pass numbered HDLC frames:
+   on the control channel each way, then on the primary channel from the source, then on
+   the control channel again, n times over, driven through v34_half_duplex_change_mode,
+   as a fax engine would. Every frame must arrive, in order. */
+#define HDX_CC_FRAMES       3
+#define HDX_PRI_FRAMES      12
+#define HDX_MAX_PHASES      64
+
+static int hdx_cycles = 0;
+static bool hdx_caller_receives = false;
+static bool request_trn16 = false;
+static int hdx_phase = 0;
+static hdlc_tx_state_t hdx_hdlc_tx[2];
+static hdlc_rx_state_t hdx_hdlc_rx[2];
+static bool hdx_tx_idle[2];
+static bool hdx_queued[2];
+/* The HDLC transmitter holds one frame at a time, so the rest wait here */
+static int hdx_to_send[2];
+static int hdx_sent[2];
+static int hdx_frame_len[2];
+static int hdx_idle_chunks;
+/* Frames received, by phase and by sender */
+static int hdx_rx_frames[HDX_MAX_PHASES][2];
+static int hdx_rx_out_of_order = 0;
+static int hdx_rx_bad = 0;
+
+static void hdx_send_next(int who)
+{
+    uint8_t buf[256];
+    int j;
+    int i;
+
+    i = hdx_sent[who];
+    buf[0] = who;
+    buf[1] = hdx_phase;
+    buf[2] = i;
+    for (j = 3;  j < hdx_frame_len[who];  j++)
+        buf[j] = (uint8_t) (j*7 + i*13 + hdx_phase);
+    /*endfor*/
+    hdlc_tx_frame(&hdx_hdlc_tx[who], buf, hdx_frame_len[who]);
+    hdx_sent[who]++;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_underflow(void *user_data)
+{
+    int who;
+
+    who = prbs_index(user_data);
+    if (hdx_sent[who] < hdx_to_send[who])
+        hdx_send_next(who);
+    else
+        hdx_tx_idle[who] = true;
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_frame_handler(void *user_data, const uint8_t *buf, int len, int ok)
+{
+    int receiver;
+    int sender;
+
+    receiver = prbs_index(user_data);
+    sender = receiver ^ 1;
+    if (len < 0)
+    {
+        printf("HDX %s hdlc status %s\n", (receiver == 0)  ?  "caller"  :  "answerer", signal_status_to_str(len));
+        return;
+    }
+    /*endif*/
+    if (!ok)
+    {
+        hdx_rx_bad++;
+        printf("HDX %s bad frame, len %d\n", (receiver == 0)  ?  "caller"  :  "answerer", len);
+        return;
+    }
+    /*endif*/
+    if (len < 3  ||  buf[0] != sender  ||  buf[1] >= HDX_MAX_PHASES)
+    {
+        hdx_rx_bad++;
+        printf("HDX %s unexpected frame, len %d\n", (receiver == 0)  ?  "caller"  :  "answerer", len);
+        return;
+    }
+    /*endif*/
+    if (buf[2] != hdx_rx_frames[buf[1]][sender])
+        hdx_rx_out_of_order++;
+    /*endif*/
+    hdx_rx_frames[buf[1]][sender]++;
+    printf("HDX %s got frame phase %d seq %d len %d\n", (receiver == 0)  ?  "caller"  :  "answerer", buf[1], buf[2], len);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_queue_frames(int who, int n, int len)
+{
+    hdx_to_send[who] = n;
+    hdx_sent[who] = 0;
+    hdx_frame_len[who] = len;
+    hdx_tx_idle[who] = false;
+    /* T.30 Annex F asks for at least 2 flags before the first frame. Send a few more, as
+       the far end's HDLC receiver needs 2 flags to find the framing. */
+    hdlc_tx_flags(&hdx_hdlc_tx[who], 8);
+    hdx_send_next(who);
+    hdx_queued[who] = true;
+    printf("HDX phase %d: %s queued %d frames\n", hdx_phase, (who == 0)  ?  "caller"  :  "answerer", n);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_cycle_step(void)
+{
+    v34_state_t *m[2];
+    int src;
+    int rcp;
+
+    if (hdx_cycles <= 0  ||  hdx_phase >= 2*hdx_cycles + 1)
+        return;
+    /*endif*/
+    m[0] = &v34_caller;
+    m[1] = &v34_answerer;
+    src = (m[0]->half_duplex_source == V34_HALF_DUPLEX_SOURCE)  ?  0  :  1;
+    rcp = src ^ 1;
+    if ((hdx_phase & 1) == 0)
+    {
+        /* A control channel phase. Each side sends its frames once its control channel is up. */
+        if (!hdx_queued[0]  &&  m[0]->tx.stage == V34_TX_STAGE_HDX_CC_DATA)
+            hdx_queue_frames(0, HDX_CC_FRAMES, 20);
+        /*endif*/
+        if (!hdx_queued[1]  &&  m[1]->tx.stage == V34_TX_STAGE_HDX_CC_DATA)
+            hdx_queue_frames(1, HDX_CC_FRAMES, 20);
+        /*endif*/
+        if (hdx_rx_frames[hdx_phase][0] >= HDX_CC_FRAMES  &&  hdx_rx_frames[hdx_phase][1] >= HDX_CC_FRAMES)
+        {
+            if (hdx_phase == 2*hdx_cycles)
+            {
+                printf("HDX phase %d done, all cycles complete\n", hdx_phase);
+                hdx_phase++;
+                return;
+            }
+            /*endif*/
+            printf("HDX phase %d done, switching to the primary channel\n", hdx_phase);
+            if (v34_half_duplex_change_mode(m[rcp], V34_HALF_DUPLEX_PRIMARY_CHANNEL))
+                printf("HDX recipient refused the change to the primary channel\n");
+            /*endif*/
+            if (v34_half_duplex_change_mode(m[src], V34_HALF_DUPLEX_PRIMARY_CHANNEL))
+                printf("HDX source refused the change to the primary channel\n");
+            /*endif*/
+            hdx_phase++;
+            hdx_queued[0] = false;
+            hdx_queued[1] = false;
+            hdx_idle_chunks = 0;
+        }
+        /*endif*/
+    }
+    else
+    {
+        /* A primary channel phase. The source sends its frames once data mode starts, and
+           turns the primary channel off when it has sent them. */
+        if (!hdx_queued[src]  &&  m[src]->tx.stage == V34_TX_STAGE_DATA)
+            hdx_queue_frames(src, HDX_PRI_FRAMES, 200);
+        /*endif*/
+        if (hdx_queued[src]  &&  hdx_tx_idle[src])
+        {
+            if (++hdx_idle_chunks == 2)
+            {
+                printf("HDX phase %d sent, switching to the control channel\n", hdx_phase);
+                if (v34_half_duplex_change_mode(m[src], V34_HALF_DUPLEX_CONTROL_CHANNEL))
+                    printf("HDX source refused the change to the control channel\n");
+                /*endif*/
+                hdx_phase++;
+                hdx_queued[0] = false;
+                hdx_queued[1] = false;
+            }
+            /*endif*/
+        }
+        /*endif*/
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_report(void)
+{
+    int p;
+    int src;
+    int expected;
+    int missing;
+
+    if (hdx_cycles <= 0)
+        return;
+    /*endif*/
+    src = (v34_caller.half_duplex_source == V34_HALF_DUPLEX_SOURCE)  ?  0  :  1;
+    missing = 0;
+    for (p = 0;  p <= 2*hdx_cycles;  p++)
+    {
+        if ((p & 1) == 0)
+        {
+            printf("HDX phase %d (control channel): caller->answerer %d/%d, answerer->caller %d/%d\n", p, hdx_rx_frames[p][0], HDX_CC_FRAMES, hdx_rx_frames[p][1], HDX_CC_FRAMES);
+            missing += (HDX_CC_FRAMES - hdx_rx_frames[p][0]) + (HDX_CC_FRAMES - hdx_rx_frames[p][1]);
+        }
+        else
+        {
+            expected = HDX_PRI_FRAMES;
+            printf("HDX phase %d (primary channel, %s sends): %d/%d\n", p, (src == 0)  ?  "caller"  :  "answerer", hdx_rx_frames[p][src], expected);
+            missing += expected - hdx_rx_frames[p][src] + hdx_rx_frames[p][src ^ 1];
+        }
+        /*endif*/
+    }
+    /*endfor*/
+    printf("HDX cycles %d: %s (%d frames missing or extra, %d out of order, %d bad)\n",
+           hdx_cycles,
+           (missing == 0  &&  hdx_rx_out_of_order == 0  &&  hdx_rx_bad == 0)  ?  "PASSED"  :  "FAILED",
+           missing,
+           hdx_rx_out_of_order,
+           hdx_rx_bad);
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -274,26 +559,18 @@ static void v34_put_aux_bit(void *user_data, int bit)
 static int v34_get_bit(void *user_data)
 {
     int bit;
-    //static int tx_bits = 0;
-    static int xxx = 0;
 
-#if 1
-    //bit = rand() & 1;
-    bit = 1;
-#endif
-    tx_buf[tx_ptr++] = bit;
-    if (tx_ptr > 1000)
-        tx_ptr = 0;
-    /*endif*/
-    //printf("Tx bit %d\n", bit);
-#if 0
-    if (++tx_bits > 100000)
+    if (hdx_cycles > 0)
     {
-        tx_bits = 0;
-        bit = 2;
+        prbs[prbs_index(user_data)].tx_bits++;
+        return hdlc_tx_get_bit(&hdx_hdlc_tx[prbs_index(user_data)]);
     }
     /*endif*/
-#endif
+    bit = prbs_get_bit(&prbs[prbs_index(user_data)]);
+    tx_buf[tx_ptr++] = bit;
+    if (tx_ptr >= 1000)
+        tx_ptr = 0;
+    /*endif*/
     return bit;
 }
 /*- End of function --------------------------------------------------------*/
@@ -306,6 +583,18 @@ static void v34_put_bit(void *user_data, int bit)
     complexf_t *coeffs;
 #endif
 
+    if (hdx_cycles > 0)
+    {
+        if (bit < 0)
+            printf("V.34 %s rx status is %s (%d)\n", (user_data == (void *) &v34_caller)  ?  "caller"  :  "answerer", signal_status_to_str(bit), bit);
+        /*endif*/
+        if (bit >= 0)
+            prbs[prbs_index(user_data) ^ 1].rx_bits++;
+        /*endif*/
+        hdlc_rx_put_bit(&hdx_hdlc_rx[prbs_index(user_data)], bit);
+        return;
+    }
+    /*endif*/
     if (bit < 0)
     {
         /* Special conditions */
@@ -334,23 +623,9 @@ static void v34_put_bit(void *user_data, int bit)
     }
     /*endif*/
 
-    if (bit != tx_buf[rx_ptr])
-    {
-        printf("Rx bit %d - %d %d\n", rx_bits, bit, tx_buf[rx_ptr]);
-        rx_bad_bits++;
-    }
-    /*endif*/
-    rx_ptr++;
-    if (rx_ptr > 1000)
-        rx_ptr = 0;
-    /*endif*/
+    /* Bits received by the caller were sent by the answerer, and vice versa */
+    prbs_put_bit(&prbs[prbs_index(user_data) ^ 1], bit);
     rx_bits++;
-    if ((rx_bits % 100000) == 0)
-    {
-        printf("%d bits received, %d bad bits\r", rx_bits, rx_bad_bits);
-        fflush(stdout);
-    }
-    /*endif*/
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -451,7 +726,7 @@ static void v34_mapping_frame_tests(int test_baud_rate, int test_bps, bool duple
     v34_set_get_aux_bit(&v34_caller, v34_get_aux_bit, &v34_caller);
     v34_set_put_aux_bit(&v34_caller, v34_put_aux_bit, &v34_caller);
     logging = v34_get_logging_state(&v34_caller);
-    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
     span_log_set_tag(logging, "caller  ");
 
     if (v34_init(&v34_answerer, test_baud_rate, test_bps, true, duplex, v34_get_bit, &v34_answerer, v34_put_bit, &v34_answerer) == NULL)
@@ -463,7 +738,7 @@ static void v34_mapping_frame_tests(int test_baud_rate, int test_bps, bool duple
     v34_set_get_aux_bit(&v34_answerer, v34_get_aux_bit, &v34_caller);
     v34_set_put_aux_bit(&v34_answerer, v34_put_aux_bit, &v34_caller);
     logging = v34_get_logging_state(&v34_answerer);
-    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
     span_log_set_tag(logging, "answerer");
 
     for (i = 0;  i < 1000;  i++)
@@ -481,16 +756,17 @@ static void v34_mapping_frame_tests(int test_baud_rate, int test_bps, bool duple
             v34_caller.rx.ibits[j] = v34_answerer.tx.ibits[j];
         /*endfor*/
 #endif
-#if 1
-        for (j = 0;  j < 8;  j++)
-        {
-            printf("Bits %d %d\n", bits[2*j], bits[2*j + 1]);
-        }
-        /*endfor*/
-#endif
         v34_put_mapping_frame(&v34_caller.rx, bits);
     }
     /*endfor*/
+    /* The answerer transmitted (prbs[1]), and the caller received */
+    printf("Mapping frame test %d baud, %dbps: %d bits sent, %d bits checked, %d errors\n",
+           test_baud_rate,
+           test_bps,
+           prbs[1].tx_bits,
+           prbs[1].rx_bits,
+           prbs[1].rx_errors);
+    exit((prbs[1].rx_bits > 1000  &&  prbs[1].rx_errors == 0)  ?  0  :  1);
 }
 /*- End of function --------------------------------------------------------*/
 #endif
@@ -510,6 +786,8 @@ int main(int argc, char *argv[])
     int i;
     int line_model_no;
     int bits_per_test;
+    int max_seconds;
+    int total_samples;
     int noise_level;
     int signal_level;
     int channel_codec;
@@ -532,12 +810,13 @@ int main(int argc, char *argv[])
     signal_level = -13;
     echo_level = -99.0f;
     bits_per_test = 50000;
+    max_seconds = 20;
     decode_test_file = NULL;
     log_audio = false;
     calling_party = true;
     test_4d = false;
     duplex = true;
-    while ((opt = getopt(argc, argv, "4a:b:B:c:d:D:e:ghlm:n:s:")) != -1)
+    while ((opt = getopt(argc, argv, "4a:b:B:c:C:d:D:e:ghlm:n:rs:t:T")) != -1)
     {
         switch (opt)
         {
@@ -617,6 +896,21 @@ int main(int argc, char *argv[])
         case 's':
             signal_level = atoi(optarg);
             break;
+        case 't':
+            max_seconds = atoi(optarg);
+            break;
+        case 'C':
+            /* Half-duplex: this many primary and control channel cycles after the first */
+            hdx_cycles = atoi(optarg);
+            break;
+        case 'r':
+            /* Half-duplex: the calling modem receives, so the answering modem is the source */
+            hdx_caller_receives = true;
+            break;
+        case 'T':
+            /* Half-duplex: ask for the 16 point TRN in INFOh */
+            request_trn16 = true;
+            break;
         default:
             //usage();
             exit(2);
@@ -663,9 +957,19 @@ int main(int argc, char *argv[])
         v34_set_get_aux_bit(&v34_caller, v34_get_aux_bit, &v34_caller);
         v34_set_put_aux_bit(&v34_caller, v34_put_aux_bit, &v34_caller);
         span_log_set_level(&v34_caller.logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+        if (!duplex)
+        {
+            /* Replay of a half-duplex fax call: -d makes us the calling source modem (we
+               send the fax), -D the answering recipient. */
+            v34_half_duplex_change_mode(&v34_caller, (calling_party)  ?  V34_HALF_DUPLEX_SOURCE  :  V34_HALF_DUPLEX_RECIPIENT);
+        }
+        /*endif*/
+        total_samples = 0;
         for (;;)
         {
+            replay_now = total_samples;
             samples = sf_readf_short(inhandle, caller_amp, SAMPLES_PER_CHUNK);
+            total_samples += samples;
             if (samples <= 0)
                 break;
             /*endif*/
@@ -716,30 +1020,34 @@ int main(int argc, char *argv[])
     }
     /*endif*/
 
+    memset(&v8_call_parms, 0, sizeof(v8_call_parms));
+    v8_call_parms.gateway_mode = false;
+    v8_call_parms.send_ci = true;
+    v8_call_parms.v92 = -1;
     v8_call_parms.modem_connect_tone = MODEM_CONNECT_TONES_NONE;
     if (duplex)
     {
-        v8_call_parms.call_function = V8_CALL_V_SERIES;
-        v8_call_parms.modulations = V8_MOD_V32
+        v8_call_parms.jm_cm.call_function = V8_CALL_V_SERIES;
+        v8_call_parms.jm_cm.modulations = V8_MOD_V32
                                   | V8_MOD_V34;
-        v8_call_parms.protocol = V8_PROTOCOL_LAPM_V42;
+        v8_call_parms.jm_cm.protocols = V8_PROTOCOL_LAPM_V42;
     }
     else
     {
-        //v8_call_parms.call_function = V8_CALL_T30_RX;
-        v8_call_parms.call_function = V8_CALL_T30_TX;
-        v8_call_parms.modulations = V8_MOD_V21
+        /* -r makes the answering modem the half-duplex source */
+        v8_call_parms.jm_cm.call_function = (hdx_caller_receives)  ?  V8_CALL_T30_RX  :  V8_CALL_T30_TX;
+        v8_call_parms.jm_cm.modulations = V8_MOD_V21
                                   | V8_MOD_V27TER
                                   | V8_MOD_V29
                                   | V8_MOD_V17
                                   | V8_MOD_V34HDX;
-        v8_call_parms.protocol = V8_PROTOCOL_NONE;
+        v8_call_parms.jm_cm.protocols = V8_PROTOCOL_NONE;
     }
     /*endif*/
-    v8_call_parms.pcm_modem_availability = 0;
-    v8_call_parms.pstn_access = 0;
-    v8_call_parms.nsf = -1;
-    v8_call_parms.t66 = -1;
+    v8_call_parms.jm_cm.pcm_modem_availability = 0;
+    v8_call_parms.jm_cm.pstn_access = 0;
+    v8_call_parms.jm_cm.nsf = -1;
+    v8_call_parms.jm_cm.t66 = -1;
     v8_init(&v8_caller, true, &v8_call_parms, v8_handler, &v34_caller);
     logging = v8_get_logging_state(&v8_caller);
     span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
@@ -756,32 +1064,36 @@ int main(int argc, char *argv[])
     v34_tx_power(&v34_caller, signal_level);
     //v34_set_qam_report_handler(&v34_caller, qam_report, (void *) &qam_caller);
     logging = v34_get_logging_state(&v34_caller);
-    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
     span_log_set_tag(logging, "caller  ");
 
+    memset(&v8_call_parms, 0, sizeof(v8_call_parms));
+    v8_call_parms.gateway_mode = false;
+    v8_call_parms.send_ci = false;
+    v8_call_parms.v92 = -1;
     v8_call_parms.modem_connect_tone = MODEM_CONNECT_TONES_ANSAM_PR;
     if (duplex)
     {
-        v8_call_parms.call_function = V8_CALL_V_SERIES;
-        v8_call_parms.modulations = V8_MOD_V32
+        v8_call_parms.jm_cm.call_function = V8_CALL_V_SERIES;
+        v8_call_parms.jm_cm.modulations = V8_MOD_V32
                                   | V8_MOD_V34;
-        v8_call_parms.protocol = V8_PROTOCOL_LAPM_V42;
+        v8_call_parms.jm_cm.protocols = V8_PROTOCOL_LAPM_V42;
     }
     else
     {
-        v8_call_parms.call_function = V8_CALL_T30_RX;
-        v8_call_parms.modulations = V8_MOD_V21
+        v8_call_parms.jm_cm.call_function = V8_CALL_T30_RX;
+        v8_call_parms.jm_cm.modulations = V8_MOD_V21
                                   | V8_MOD_V27TER
                                   | V8_MOD_V29
                                   | V8_MOD_V17
                                   | V8_MOD_V34HDX;
-        v8_call_parms.protocol = V8_PROTOCOL_NONE;
-        v8_call_parms.pcm_modem_availability = 0;
+        v8_call_parms.jm_cm.protocols = V8_PROTOCOL_NONE;
+        v8_call_parms.jm_cm.pcm_modem_availability = 0;
     }
     /*endif*/
-    v8_call_parms.pstn_access = 0;
-    v8_call_parms.nsf = -1;
-    v8_call_parms.t66 = -1;
+    v8_call_parms.jm_cm.pstn_access = 0;
+    v8_call_parms.jm_cm.nsf = -1;
+    v8_call_parms.jm_cm.t66 = -1;
     v8_init(&v8_answerer, false, &v8_call_parms, v8_handler, &v34_answerer);
     logging = v8_get_logging_state(&v8_answerer);
     span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
@@ -793,12 +1105,15 @@ int main(int argc, char *argv[])
         exit(2);
     }
     /*endif*/
+    /* V34_TEST_INFOH_TRN16=1: the half-duplex recipient asks for the 16 point TRN */
+    v34_caller.tx.infoh_request_trn16 =
+    v34_answerer.tx.infoh_request_trn16 = request_trn16;
     v34_set_get_aux_bit(&v34_answerer, v34_get_aux_bit, &v34_caller);
     v34_set_put_aux_bit(&v34_answerer, v34_put_aux_bit, &v34_caller);
     v34_tx_power(&v34_answerer, signal_level);
     //v34_set_qam_report_handler(&v34_answerer, qam_report, (void *) &qam_answerer);
     logging = v34_get_logging_state(&v34_answerer);
-    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
+    span_log_set_level(logging, SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_SAMPLE_TIME | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_SHOW_TAG | SPAN_LOG_FLOW);
     span_log_set_tag(logging, "answerer");
 
     qam_caller.s = &v34_caller;
@@ -833,9 +1148,22 @@ int main(int argc, char *argv[])
         exit(2);
     }
     /*endif*/
+    if (!duplex  &&  hdx_cycles > 0)
+    {
+        if (hdx_cycles > (HDX_MAX_PHASES - 1)/2)
+            hdx_cycles = (HDX_MAX_PHASES - 1)/2;
+        /*endif*/
+        for (i = 0;  i < 2;  i++)
+        {
+            hdlc_tx_init(&hdx_hdlc_tx[i], false, 2, false, hdx_underflow, (i == 0)  ?  (void *) &v34_caller  :  (void *) &v34_answerer);
+            hdlc_rx_init(&hdx_hdlc_rx[i], false, true, 2, hdx_frame_handler, (i == 0)  ?  (void *) &v34_caller  :  (void *) &v34_answerer);
+        }
+        /*endfor*/
+    }
+    /*endif*/
     caller_phase = 0;
     answerer_phase = 0;
-    for (;;)
+    for (total_samples = 0;  total_samples < max_seconds*SAMPLE_RATE;  total_samples += SAMPLES_PER_CHUNK)
     {
         samples = 0;
         if (caller_phase == 0)
@@ -854,7 +1182,6 @@ int main(int argc, char *argv[])
         /*endif*/
         if (samples < SAMPLES_PER_CHUNK)
         {
-printf("Caller silence %d\n", SAMPLES_PER_CHUNK - samples);
             vec_zeroi16(&caller_amp[samples], SAMPLES_PER_CHUNK - samples);
             samples = SAMPLES_PER_CHUNK;
         }
@@ -882,7 +1209,6 @@ printf("Caller silence %d\n", SAMPLES_PER_CHUNK - samples);
         /*endif*/
         if (samples < SAMPLES_PER_CHUNK)
         {
-printf("Answerer silence %d\n", SAMPLES_PER_CHUNK - samples);
             vec_zeroi16(&answerer_amp[samples], SAMPLES_PER_CHUNK - samples);
             samples = SAMPLES_PER_CHUNK;
         }
@@ -917,6 +1243,10 @@ printf("Answerer silence %d\n", SAMPLES_PER_CHUNK - samples);
                              answerer_model_amp,
                              answerer_amp,
                              samples);
+        /* V34_TEST_MUTE_C2A=secs,ms and V34_TEST_MUTE_A2C=secs,ms silence one direction of
+           the line for a while, e.g. to make the far modem miss a phase reversal */
+        span_log_bump_samples(v34_get_logging_state(&v34_caller), samples);
+        span_log_bump_samples(v34_get_logging_state(&v34_answerer), samples);
 
         if (answerer_phase == 0)
         {
@@ -929,7 +1259,7 @@ printf("Answerer silence %d\n", SAMPLES_PER_CHUNK - samples);
         }
         else
         {
-            if ((residue = v34_rx(&v34_answerer, caller_amp, samples)))
+            if ((residue = v34_rx(&v34_answerer, caller_model_amp, samples)))
             {
                 printf("Restarting on zero output\n");
                 v34_restart(&v34_answerer, test_baud_rate, test_bps, duplex);
@@ -957,7 +1287,7 @@ printf("Answerer silence %d\n", SAMPLES_PER_CHUNK - samples);
         }
         else
         {
-            if ((residue = v34_rx(&v34_caller, answerer_amp, samples)))
+            if ((residue = v34_rx(&v34_caller, answerer_model_amp, samples)))
             {
                 printf("Restarting on zero output\n");
                 v34_restart(&v34_caller, test_baud_rate, test_bps, duplex);
@@ -974,6 +1304,7 @@ printf("Answerer silence %d\n", SAMPLES_PER_CHUNK - samples);
             out_amp[2*i + 1] = 0;
         /*endfor*/
 
+        hdx_cycle_step();
         if (log_audio)
         {
             outframes = sf_writef_short(outhandle, out_amp, SAMPLES_PER_CHUNK);
@@ -996,6 +1327,10 @@ printf("Answerer silence %d\n", SAMPLES_PER_CHUNK - samples);
         /*endif*/
     }
     /*endif*/
+    /* prbs[0] is sent by the caller and checked by the answerer, and prbs[1] the reverse */
+    printf("Data caller->answerer: %d bits sent, %d bits checked, %d errors\n", prbs[0].tx_bits, prbs[0].rx_bits, prbs[0].rx_errors);
+    printf("Data answerer->caller: %d bits sent, %d bits checked, %d errors\n", prbs[1].tx_bits, prbs[1].rx_bits, prbs[1].rx_errors);
+    hdx_report();
     return 0;
 }
 /*- End of function --------------------------------------------------------*/

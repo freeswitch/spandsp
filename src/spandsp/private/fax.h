@@ -41,6 +41,67 @@ struct fax_state_s
     fax_modems_state_t modems;
     /*! \brief V.8 */
     v8_state_t v8;
+#if defined(SPANDSP_SUPPORT_V34)
+    /*! \brief Where we are with V.8 and V.34 (FAX_V34_xxx) */
+    int v34_phase;
+    /*! \brief True once V.8 has finished sending */
+    bool v8_tx_done;
+    /*! \brief Samples the calling side has waited in V.8 for the answer tone */
+    int v8_wait_samples;
+    /*! \brief True while the calling side listens for V.21 during V.8 */
+    bool v8_v21_listen;
+    /*! \brief True if we are the V.34 half-duplex source, which sends the image */
+    bool v34_source;
+    /*! \brief True once the control channel has first come up */
+    bool v34_cc_up;
+    /*! \brief The source sends ones on the control channel before the primary channel
+               (T.30 Annex F), and counts them */
+    bool v34_send_ones;
+    /*! \brief True from asking for the primary channel to turn off, until control channel
+               data starts. Frames T.30 queues meanwhile wait. */
+    bool v34_hold_hdlc;
+    /*! \brief The last 8 HDLC bits sent, to find the end of a flag */
+    int v34_last8;
+    /*! \brief Ones still to send, to close a broken flag with an abort */
+    int v34_abort_bits;
+    /*! \brief Samples left in a pause T.30 asked for */
+    int v34_pause_samples;
+    /*! \brief True once T.30 has shut down the HDLC transmitter. Flags follow until the
+               next restart. */
+    bool v34_hdlc_ended;
+    int v34_ones_sent;
+    /*! \brief True once the far end's control channel has gone quiet */
+    bool v34_far_quiet;
+    /*! \brief The recipient waits for 40 ones on the control channel, before it goes
+               quiet and receives the primary channel (T.30 Annex F) */
+    bool v34_wait_ones;
+    int v34_ones_run;
+    /*! \brief The V.34 transmit stage at the last bit taken, to spot the start of data */
+    int v34_last_tx_stage;
+    /*! \brief Bits of preamble flags still to send */
+    int v34_preamble_bits;
+    /*! \brief V.34: the primary channel data rate of the last page sent or received, in bps
+               (0 until one has been), and the control channel rate (1200 or 2400) */
+    int v34_data_rate;
+    int v34_control_rate;
+    /*! \brief The last modem types T.30 asked for, to replay if V.8 does not lead to V.34 */
+    int last_rx_type[4];
+    int last_tx_type[4];
+    /*! \brief True to send CM after plain ANS too (V.34 first) */
+    bool v8_cm_on_ans;
+    /*! \brief Calling side: true to send CI when a DIS has the V.8 bit (T.30 6.1.4) */
+    bool v8_ci_on_dis;
+    /*! \brief Calling side: CI has been tried in this call */
+    bool v8_ci_tried;
+    /*! \brief Answering side: V.8 fell back, DIS still has the V.8 bit, and V.8 listens
+               for CI, which restarts it with ANSam (T.30 6.1.3 and 6.1.4) */
+    bool v8_ci_listen;
+    /*! \brief Answering side: what V.8 reported while listening for CI, acted on once
+               it has returned */
+    int v8_ci_event;
+    /*! \brief Answering side: V.8 has been restarted by a CI */
+    bool v8_ci_answered;
+#endif
 
     /*! \brief Error and flow logging control */
     logging_state_t logging;

@@ -135,6 +135,82 @@ enum
     T38_TIMED_STEP_NO_SIGNAL = 0x60
 };
 
+/* V.8 and V.34 half-duplex over T.38 version 3 (T.38 clause 10) */
+enum
+{
+    /* No V.34. Ordinary T.38. */
+    T38_V34_OFF = 0,
+    /* We answered with the v8-ansam indicator, and wait for a cm-message */
+    T38_V34_ANSAM_SENT,
+    /* We sent a cm-message, and wait for a jm-message */
+    T38_V34_CM_SENT,
+    /* V.34 half-duplex: T.30 frames go on the control channel, images on the primary channel */
+    T38_V34_ACTIVE
+};
+
+static void t38_v34_fallback(t38_terminal_state_t *s, const char *why);
+
+static bool t38_v34_allowed(t38_terminal_state_t *s)
+{
+#if defined(SPANDSP_SUPPORT_V34)
+    /* V.34 needs T.38 version 3 at both ends (which the call set up agreed), and ECM (T.30 Annex F) */
+    return (s->t38_fe.t38.t38_version >= 3
+            &&
+            (s->t30.supported_modems & T30_SUPPORT_V34HDX)
+            &&
+            s->t30.ecm_allowed);
+#else
+    return false;
+#endif
+}
+/*- End of function --------------------------------------------------------*/
+
+static int t38_v34_primary_rate(t38_terminal_state_t *s)
+{
+    t38_terminal_front_end_state_t *fe;
+
+    /* The source must not send faster than the far end's primary channel (T.38 10.2) */
+    fe = &s->t38_fe;
+    if (fe->v34_far_rate > 0  &&  fe->v34_far_rate < fe->v34_rate)
+        return fe->v34_far_rate;
+    /*endif*/
+    return fe->v34_rate;
+}
+/*- End of function --------------------------------------------------------*/
+
+static int t38_v34_send_v8(t38_terminal_state_t *s, int field_type, const char *msg)
+{
+    t38_terminal_front_end_state_t *fe;
+
+    fe = &s->t38_fe;
+    fe->v34_v8_messages_tx++;
+    return t38_core_send_data(&fe->t38, T38_DATA_V8, field_type, (const uint8_t *) msg, strlen(msg), T38_PACKET_CATEGORY_CONTROL_DATA_END);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void t38_v34_start(t38_terminal_state_t *s, bool source)
+{
+    t38_terminal_front_end_state_t *fe;
+
+    fe = &s->t38_fe;
+    fe->v34_state = T38_V34_ACTIVE;
+    fe->v34_source = source;
+    fe->v34_tx_channel = -1;
+    span_log(&s->logging, SPAN_LOG_FLOW, "V.34 half-duplex over T.38 as the %s, primary channel %dbps\n", (source)  ?  "source"  :  "recipient", fe->v34_rate);
+    t30_set_v34_mode(&s->t30, true);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void t38_v34_send_rate(t38_terminal_state_t *s)
+{
+    char buf[12];
+
+    /* v34-pri-rate: three IA5 digits, in units of 100 bits/s */
+    snprintf(buf, sizeof(buf), "%03d", s->t38_fe.v34_rate/100);
+    t38_core_send_data(&s->t38_fe.t38, T38_DATA_V34_PRI_RATE, T38_FIELD_V34RATE, (const uint8_t *) buf, 3, T38_PACKET_CATEGORY_CONTROL_DATA_END);
+}
+/*- End of function --------------------------------------------------------*/
+
 static __inline__ int front_end_status(t38_terminal_state_t *s, int status)
 {
     t30_front_end_status(&s->t30, status);
@@ -277,6 +353,10 @@ static int process_rx_indicator(t38_core_state_t *t, void *user_data, int indica
     case T38_IND_V17_14400_SHORT_TRAINING:
     case T38_IND_V17_14400_LONG_TRAINING:
     case T38_IND_V34_PRI_CHANNEL:
+        if (fe->v34_state == T38_V34_ACTIVE)
+            fe->v34_tx_channel = -1;
+        /*endif*/
+        /* Fall through */
     case T38_IND_V33_12000_TRAINING:
     case T38_IND_V33_14400_TRAINING:
         /* We really don't care what kind of modem is delivering the following image data.
@@ -285,9 +365,28 @@ static int process_rx_indicator(t38_core_state_t *t, void *user_data, int indica
         front_end_status(s, T30_FRONT_END_SIGNAL_PRESENT);
         break;
     case T38_IND_V8_ANSAM:
+        /* The answerer can do V.8. If we are calling, and can do V.34, send our profile in a
+           cm-message (T.38 10.1). Otherwise treat it as CED. */
+        if (s->t30.calling_party  &&  fe->v34_state == T38_V34_OFF  &&  t38_v34_allowed(s))
+        {
+            /* Profile 3 is a V.34 and G3 sending terminal, profile 4 a receiving one */
+            span_log(&s->logging, SPAN_LOG_FLOW, "V.8 ANSam indicator. Sending CM profile %s\n", (s->t30.tx_file[0])  ?  "3"  :  "4");
+            t38_v34_send_v8(s, T38_FIELD_CM_MESSAGE, (s->t30.tx_file[0])  ?  "3"  :  "4");
+            fe->v34_state = T38_V34_CM_SENT;
+        }
+        /*endif*/
+        front_end_status(s, T30_FRONT_END_CED_PRESENT);
+        break;
     case T38_IND_V8_SIGNAL:
+        /* Turn around polling (T.38 10.3.5) is not supported */
+        span_log(&s->logging, SPAN_LOG_FLOW, "V.8 signal indicator (turn around polling is not supported)\n");
+        break;
     case T38_IND_V34_CC_RETRAIN:
-        /* V.34 support is a work in progress. */
+        /* A rate change at the far side. The new rate follows in a v34-pri-rate message. A
+           terminal has no modem to retrain, so there is nothing more to do. */
+        span_log(&s->logging, SPAN_LOG_FLOW, "V.34 control channel retrain indicator\n");
+        fe->timeout_rx_samples = fe->samples + milliseconds_to_samples(MID_RX_TIMEOUT);
+        front_end_status(s, T30_FRONT_END_SIGNAL_PRESENT);
         break;
     default:
         front_end_status(s, T30_FRONT_END_SIGNAL_ABSENT);
@@ -356,7 +455,28 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
             else
                 span_log(&s->logging, SPAN_LOG_FLOW, "Bad length for CM message - %d\n", len);
             /*endif*/
-            //front_end_status(s, T30_FRONT_END_RECEIVE_COMPLETE);
+            /* Repeats of the same message come with new sequence numbers. Act only on the first. */
+            if (len < 1  ||  fe->v34_state != T38_V34_ANSAM_SENT)
+                break;
+            /*endif*/
+            /* Profiles 3 and 4 offer V.34 and G3, 5 and 6 V.34 only. 3 and 5 are sending terminals. */
+            if (buf[0] >= '3'  &&  buf[0] <= '6')
+            {
+                t38_v34_send_v8(s, T38_FIELD_JM_MESSAGE, "A0");
+                t38_v34_send_rate(s);
+                /* We answer, so we send the image if the caller wants to receive (T.30 Annex F) */
+                t38_v34_start(s, (buf[0] == '4'  ||  buf[0] == '6'));
+            }
+            else
+            {
+                t38_v34_send_v8(s, T38_FIELD_JM_MESSAGE, (buf[0] == '1'  ||  buf[0] == '2')  ?  "N1"  :  "N0");
+                t38_v34_fallback(s, "CM profile without V.34");
+            }
+            /*endif*/
+            /* ANSam has served its purpose. Finish the CED step now, so T.30 sends DIS. */
+            if ((fe->timed_step & 0xFFF0) == T38_TIMED_STEP_CED)
+                fe->next_tx_samples = fe->samples;
+            /*endif*/
             break;
         case T38_FIELD_JM_MESSAGE:
             if (len >= 2)
@@ -364,7 +484,19 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
             else
                 span_log(&s->logging, SPAN_LOG_FLOW, "Bad length for JM message - %d\n", len);
             /*endif*/
-            //front_end_status(s, T30_FRONT_END_RECEIVE_COMPLETE);
+            if (len < 2  ||  fe->v34_state != T38_V34_CM_SENT)
+                break;
+            /*endif*/
+            if (buf[0] == 'A')
+            {
+                /* We are calling, so we are the source if we have something to send */
+                t38_v34_start(s, s->t30.tx_file[0] != '\0');
+            }
+            else
+            {
+                t38_v34_fallback(s, "JM nACK");
+            }
+            /*endif*/
             break;
         case T38_FIELD_CI_MESSAGE:
             if (len >= 1)
@@ -389,6 +521,9 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
                    actual bit rate. */
                 fe->t38.v34_rate = t38_v34rate_to_bps(buf, len);
                 span_log(&s->logging, SPAN_LOG_FLOW, "V.34 rate %d bps\n", fe->t38.v34_rate);
+                if (fe->t38.v34_rate > 0)
+                    fe->v34_far_rate = fe->t38.v34_rate;
+                /*endif*/
             }
             else
             {
@@ -405,6 +540,9 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
         break;
     }
     /*endswitch*/
+    if (data_type == T38_DATA_V34_PRI_CH)
+        fe->v34_pri_packets_rx++;
+    /*endif*/
     switch (field_type)
     {
     case T38_FIELD_HDLC_DATA:
@@ -492,6 +630,13 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
         }
         /*endif*/
         fe->rx_data_missing = false;
+        if (data_type == T38_DATA_V34_CC_1200)
+        {
+            /* V.34 control channel: flags follow the frame, and the carrier stays up (T.38 Table 5) */
+            fe->timeout_rx_samples = 0;
+            break;
+        }
+        /*endif*/
         if (t->current_rx_data_type != data_type  ||  t->current_rx_field_type != field_type)
             hdlc_accept_frame(s, NULL, SIG_STATUS_CARRIER_DOWN, true);
         /*endif*/
@@ -518,6 +663,13 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
         }
         /*endif*/
         fe->rx_data_missing = false;
+        if (data_type == T38_DATA_V34_CC_1200)
+        {
+            /* V.34 control channel: flags follow the frame, and the carrier stays up (T.38 Table 5) */
+            fe->timeout_rx_samples = 0;
+            break;
+        }
+        /*endif*/
         if (t->current_rx_data_type != data_type  ||  t->current_rx_field_type != field_type)
             hdlc_accept_frame(s, NULL, SIG_STATUS_CARRIER_DOWN, true);
         /*endif*/
@@ -877,6 +1029,24 @@ static int stream_hdlc(t38_terminal_state_t *s)
         switch (fe->timed_step)
         {
         case T38_TIMED_STEP_HDLC_MODEM:
+            if (fe->v34_state == T38_V34_ACTIVE)
+            {
+                /* V.34: no silence between messages. Announce the channel if it changes, then
+                   send at once (the control channel sends flags between messages). */
+                fe->next_tx_samples = fe->samples;
+                if (fe->v34_tx_channel != fe->next_tx_indicator)
+                {
+                    if ((delay = t38_core_send_indicator(&fe->t38, fe->next_tx_indicator)) < 0)
+                        return delay;
+                    /*endif*/
+                    fe->v34_tx_channel = fe->next_tx_indicator;
+                    delay += t38_core_send_flags_delay(&fe->t38, fe->next_tx_indicator);
+                }
+                /*endif*/
+                fe->timed_step = T38_TIMED_STEP_HDLC_MODEM_3;
+                break;
+            }
+            /*endif*/
             /* Create a 75ms silence */
             if (fe->t38.current_tx_indicator != T38_IND_NO_SIGNAL)
             {
@@ -917,6 +1087,9 @@ static int stream_hdlc(t38_terminal_state_t *s)
             break;
         case T38_TIMED_STEP_HDLC_MODEM_3:
             /* Send a chunk of HDLC data */
+            if (fe->current_tx_data_type == T38_DATA_V34_PRI_CH)
+                fe->v34_pri_packets_tx++;
+            /*endif*/
             i = fe->hdlc_tx.len - fe->hdlc_tx.ptr;
             if (fe->octets_per_data_packet >= i)
             {
@@ -1038,6 +1211,15 @@ static int stream_hdlc(t38_terminal_state_t *s)
             /*endif*/
             break;
         case T38_TIMED_STEP_HDLC_MODEM_5:
+            if (fe->v34_state == T38_V34_ACTIVE)
+            {
+                /* V.34: the channel carries on with flags. Nothing to send. */
+                delay = 0;
+                fe->timed_step = (fe->queued_timed_step != T38_TIMED_STEP_NONE)  ?  fe->queued_timed_step  :  T38_TIMED_STEP_NONE;
+                fe->queued_timed_step = T38_TIMED_STEP_NONE;
+                return delay;
+            }
+            /*endif*/
             /* Note that some boxes do not like us sending a T38_FIELD_HDLC_SIG_END at this point.
                A T38_IND_NO_SIGNAL should always be OK. */
             delay = set_no_signal(s);
@@ -1078,6 +1260,8 @@ static int stream_ced(t38_terminal_state_t *s)
                of silence, starting the delay with a no signal indication makes sense.
                We do need a 200ms delay, as that is a specification requirement. */
             fe->timed_step = T38_TIMED_STEP_CED_2;
+            /* DIS offers V.8 only if V.8 can run over the agreed T.38 version */
+            t30_set_v8_offered(&s->t30, t38_v34_allowed(s));
             if ((delay = t38_core_send_indicator(&fe->t38, T38_IND_NO_SIGNAL)) < 0)
                 return delay;
             /*endif*/
@@ -1087,14 +1271,36 @@ static int stream_ced(t38_terminal_state_t *s)
         case T38_TIMED_STEP_CED_2:
             /* Initial 200ms delay over. Send the CED indicator */
             fe->timed_step = T38_TIMED_STEP_CED_3;
-            if ((delay = t38_core_send_indicator(&fe->t38, T38_IND_CED)) < 0)
-                return delay;
+            if (!s->t30.calling_party  &&  fe->v34_state == T38_V34_OFF  &&  t38_v34_allowed(s))
+            {
+                /* Answer with ANSam, and give the caller time to send a cm-message (T.38 10.1).
+                   A caller that does not know V.8 hears it as CED. */
+                if ((delay = t38_core_send_indicator(&fe->t38, T38_IND_V8_ANSAM)) < 0)
+                    return delay;
+                /*endif*/
+                fe->v34_state = T38_V34_ANSAM_SENT;
+                /* This is a wait for the far end, so it applies without pacing too. A cm-message cuts it short.
+                   An audio V.8 caller behind a gateway sends CM only after it has recognised ANSam and waited
+                   Te, and the gateway passes it on only once it has heard it twice: often 3s or more. A V.8
+                   answerer sends ANSam for up to 5s waiting for CM (V.8 8.2), so wait that long. */
+                delay = 5000000;
+            }
+            else
+            {
+                if ((delay = t38_core_send_indicator(&fe->t38, T38_IND_CED)) < 0)
+                    return delay;
+                /*endif*/
+            }
             /*endif*/
             fe->current_tx_data_type = T38_DATA_NONE;
             break;
         case T38_TIMED_STEP_CED_3:
             /* End of CED */
+            if (fe->v34_state == T38_V34_ANSAM_SENT)
+                t38_v34_fallback(s, "no CM after ANSam");
+            /*endif*/
             fe->timed_step = fe->queued_timed_step;
+            fe->queued_timed_step = T38_TIMED_STEP_NONE;
             if (front_end_status(s, T30_FRONT_END_SEND_STEP_COMPLETE) < 0)
                 return -1;
             /*endif*/
@@ -1125,6 +1331,8 @@ static int stream_cng(t38_terminal_state_t *s)
                be sending 200ms of silence, according to T.30, starting that delay with
                a no signal indication makes sense. */
             fe->timed_step = T38_TIMED_STEP_CNG_2;
+            /* DIS offers V.8 only if V.8 can run over the agreed T.38 version */
+            t30_set_v8_offered(&s->t30, t38_v34_allowed(s));
             if ((delay = t38_core_send_indicator(&fe->t38, T38_IND_NO_SIGNAL)) < 0)
                 return delay;
             /*endif*/
@@ -1258,6 +1466,43 @@ static void set_tx_type(void *user_data, int type, int bit_rate, int short_train
     s = (t38_terminal_state_t *) user_data;
     fe = &s->t38_fe;
     span_log(&s->logging, SPAN_LOG_FLOW, "Set tx type %d\n", type);
+    if (fe->v34_state == T38_V34_ACTIVE)
+    {
+        switch (type)
+        {
+        case T30_MODEM_V21:
+            /* T.30 frames go on the control channel, at 1200bps */
+            set_octets_per_data_packet(s, 1200);
+            fe->next_tx_indicator = T38_IND_V34_CNTL_CHANNEL_1200;
+            fe->current_tx_data_type = T38_DATA_V34_CC_1200;
+            start_tx(fe, true);
+            fe->current_tx_type = type;
+            return;
+        case T30_MODEM_V17:
+        case T30_MODEM_V27TER:
+        case T30_MODEM_V29:
+        case T30_MODEM_V34HDX:
+            /* The image goes on the primary channel (always ECM, T.30 Annex F) */
+            set_octets_per_data_packet(s, t38_v34_primary_rate(s));
+            fe->next_tx_indicator = T38_IND_V34_PRI_CHANNEL;
+            fe->current_tx_data_type = T38_DATA_V34_PRI_CH;
+            start_tx(fe, true);
+            fe->current_tx_type = type;
+            return;
+        case T30_MODEM_NONE:
+            /* The control channel carries on */
+            fe->current_tx_type = type;
+            return;
+        case T30_MODEM_DONE:
+            /* End of the control channel (T.38 10.3.7) */
+            t38_core_send_indicator(&fe->t38, T38_IND_NO_SIGNAL);
+            break;
+        default:
+            break;
+        }
+        /*endswitch*/
+    }
+    /*endif*/
     if (fe->current_tx_type == type)
         return;
     /*endif*/
@@ -1377,6 +1622,39 @@ static void set_tx_type(void *user_data, int type, int bit_rate, int short_train
 }
 /*- End of function --------------------------------------------------------*/
 
+static void t38_v34_fallback(t38_terminal_state_t *s, const char *why)
+{
+    span_log(&s->logging, SPAN_LOG_FLOW, "No V.34 (%s). Continuing as ordinary T.38\n", why);
+    s->t38_fe.v34_state = T38_V34_OFF;
+    t30_set_v34_mode(&s->t30, false);
+    /* V.8 is over for this call, so DIS must not invite a CI */
+    t30_set_v8_offered(&s->t30, false);
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(void) t38_terminal_set_v34_rate(t38_terminal_state_t *s, int bit_rate)
+{
+    if (bit_rate >= 2400  &&  bit_rate <= 33600)
+        s->t38_fe.v34_rate = bit_rate;
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(int) t38_terminal_get_v34_stats(t38_terminal_state_t *s, int *pri_packets_tx, int *pri_packets_rx, int *far_rate)
+{
+    if (pri_packets_tx)
+        *pri_packets_tx = s->t38_fe.v34_pri_packets_tx;
+    /*endif*/
+    if (pri_packets_rx)
+        *pri_packets_rx = s->t38_fe.v34_pri_packets_rx;
+    /*endif*/
+    if (far_rate)
+        *far_rate = s->t38_fe.v34_far_rate;
+    /*endif*/
+    return (s->t38_fe.v34_state == T38_V34_ACTIVE);
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(void) t38_terminal_set_config(t38_terminal_state_t *s, int config)
 {
     if ((config & T38_TERMINAL_OPTION_NO_PACING))
@@ -1472,6 +1750,13 @@ static int t38_terminal_t38_fe_restart(t38_terminal_state_t *s)
     fe->timed_step = T38_TIMED_STEP_NONE;
     //fe->t38.iaf = T30_IAF_MODE_T37 | T30_IAF_MODE_T38;
     fe->t38.iaf = T30_IAF_MODE_T38;
+    fe->v34_state = T38_V34_OFF;
+    fe->v34_far_rate = 0;
+    fe->v34_tx_channel = -1;
+    fe->v34_pri_packets_tx = 0;
+    fe->v34_pri_packets_rx = 0;
+    fe->v34_v8_messages_tx = 0;
+    t30_set_v34_mode(&s->t30, false);
 
     fe->current_tx_data_type = T38_DATA_NONE;
     fe->next_tx_samples = 0;
@@ -1502,6 +1787,9 @@ static int t38_terminal_t38_fe_init(t38_terminal_state_t *s,
     fe->rx_signal_present = false;
     fe->timed_step = T38_TIMED_STEP_NONE;
     fe->queued_timed_step = T38_TIMED_STEP_NONE;
+    fe->v34_state = T38_V34_OFF;
+    fe->v34_rate = 33600;
+    fe->v34_tx_channel = -1;
     //fe->t38.iaf = T30_IAF_MODE_T37 | T30_IAF_MODE_T38;
     fe->t38.iaf = T30_IAF_MODE_T38;
 
@@ -1528,6 +1816,12 @@ SPAN_DECLARE(int) t38_terminal_restart(t38_terminal_state_t *s,
     t38_terminal_t38_fe_restart(s);
     t30_restart(&s->t30, calling_party);
     return 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(size_t) t38_terminal_state_size(void)
+{
+    return sizeof(t38_terminal_state_t);
 }
 /*- End of function --------------------------------------------------------*/
 

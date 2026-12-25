@@ -83,6 +83,7 @@
 #include "spandsp/bitstream.h"
 #include "spandsp/v34.h"
 #endif
+#include "spandsp/v8.h"
 #include "spandsp/super_tone_rx.h"
 #include "spandsp/modem_connect_tones.h"
 #include "spandsp/timezone.h"
@@ -122,6 +123,7 @@
 #include "spandsp/private/v29tx.h"
 #include "spandsp/private/v29rx.h"
 #include "spandsp/private/modem_connect_tones.h"
+#include "spandsp/private/v8.h"
 #include "spandsp/private/hdlc.h"
 #include "spandsp/private/fax_modems.h"
 #include "spandsp/private/timezone.h"
@@ -138,6 +140,10 @@
 #include "spandsp/private/t38_core.h"
 #include "spandsp/private/t38_non_ecm_buffer.h"
 #include "spandsp/private/t38_gateway.h"
+
+#if defined(SPANDSP_SUPPORT_V34)
+#include "v34_local.h"
+#endif
 
 /*! The number of bytes which must be in the audio to T.38 HDLC buffer before we start
     outputting them as IFP messages. */
@@ -200,6 +206,1196 @@ static void non_ecm_put_bit(void *user_data, int bit);
 static void non_ecm_remove_fill_and_put_bit(void *user_data, int bit);
 static void non_ecm_push_residue(t38_gateway_state_t *s);
 static void tone_detected(void *user_data, int tone, int level, int delay);
+static void set_octets_per_data_packet(t38_gateway_state_t *s, int bit_rate);
+
+#if defined(SPANDSP_SUPPORT_V34)
+/* V.8 and V.34 half-duplex relay (T.38 version 3, clause 10, and T.30 Annex F).
+
+   On the audio side the gateway runs V.8, and then the V.34 half-duplex modem: the control
+   channel carries the T.30 frames, and the primary channel the ECM image frames. On the
+   T.38 side, V.8 goes as cm-message and jm-message, the control channel as v34-CC-1200 data
+   and the primary channel as v34-pri-ch data, each announced by its indicator. The primary
+   channel rate goes as v34-pri-rate.
+
+   The audio V.34 modem never runs faster than the T.38 side announced. Our own audio rate
+   goes to the T.38 side whenever it is known or changes (with a v34-CC-retrain indicator
+   for a change), so a T.38 source never outruns the audio side.
+
+   If either side cannot do V.34 (T.38 version below 3, no V.34 or no ECM here, no CM or JM,
+   or a JM without V.34), the call carries on through the ordinary V.17/V.29/V.27ter relay. */
+enum
+{
+    GW_V34_UNCHECKED = 0,
+    /* No V.8 or V.34 relay on this call */
+    GW_V34_OFF,
+    /* A V.8 calling side listens for ANSam on the audio side */
+    GW_V34_WATCH,
+    /* ANSam heard. The V.8 caller waits for the T.38 side's CM, then sends CM */
+    GW_V34_V8_CALLER,
+    /* The T.38 side sent ANSam. The V.8 answerer sends ANSam, and answers CM once the T.38
+       side's JM is in */
+    GW_V34_V8_ANSWERER,
+    /* V.34 half-duplex runs on the audio side */
+    GW_V34_ACTIVE
+};
+
+enum
+{
+    GW_PENDING_NONE = 0,
+    /* Image frames from T.38 wait. Ones on the control channel first. */
+    GW_PENDING_ONES,
+    /* A control frame from T.38 waits. The primary channel ends first. */
+    GW_PENDING_CC
+};
+
+enum
+{
+    GW_CH_CC = 0,
+    GW_CH_PRI = 1
+};
+
+#define GW_V34_WATCH_TIME_MS        15000
+#define GW_V34_CM_WAIT_MS           4000
+#define GW_V34_JM_WAIT_MS           3000
+#define GW_V34_ONES_FOR_PRIMARY     40
+#define GW_V34_REPEAT_UNANSWERED_MS 3500
+#define GW_V34_REPEAT_AFTER_ANSWER_MS   2000
+
+static bool v34_relay_possible(t38_gateway_state_t *s)
+{
+    return ((s->core.supported_modems & T30_SUPPORT_V34HDX)
+            &&
+            s->core.ecm_allowed
+            &&
+            s->t38x.t38.t38_version >= 3);
+}
+/*- End of function --------------------------------------------------------*/
+
+static int v34_gw_modulations(t38_gateway_state_t *s)
+{
+    int mods;
+
+    mods = V8_MOD_V21 | V8_MOD_V34HDX;
+    if ((s->core.supported_modems & T30_SUPPORT_V27TER))
+        mods |= V8_MOD_V27TER;
+    /*endif*/
+    if ((s->core.supported_modems & T30_SUPPORT_V29))
+        mods |= V8_MOD_V29;
+    /*endif*/
+    if ((s->core.supported_modems & T30_SUPPORT_V17))
+        mods |= V8_MOD_V17;
+    /*endif*/
+    return mods;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_v8_handler(void *user_data, v8_parms_t *result);
+
+static void v34_gw_v8_restart(t38_gateway_state_t *s, bool calling)
+{
+    t38_gateway_v34_state_t *g;
+    v8_parms_t parms;
+
+    g = &s->core.v34;
+    memset(&parms, 0, sizeof(parms));
+    parms.gateway_mode = true;
+    parms.modem_connect_tone = MODEM_CONNECT_TONES_ANSAM_PR;
+    parms.send_ci = false;
+    parms.v92 = -1;
+    parms.jm_cm.call_function = V8_CALL_T30_TX;
+    parms.jm_cm.modulations = v34_gw_modulations(s);
+    parms.jm_cm.protocols = V8_PROTOCOL_NONE;
+    parms.jm_cm.pcm_modem_availability = 0;
+    parms.jm_cm.pstn_access = 0;
+    parms.jm_cm.nsf = -1;
+    parms.jm_cm.t66 = -1;
+    v8_init(&g->v8, calling, &parms, v34_gw_v8_handler, s);
+    span_log_set_level(v8_get_logging_state(&g->v8), span_log_get_level(&s->logging));
+    span_log_set_message_handler(v8_get_logging_state(&g->v8), s->logging.span_message, s->logging.user_data);
+    g->calling = calling;
+    g->v8_tx_done = false;
+    g->v8_waiting = false;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_check(t38_gateway_state_t *s)
+{
+    t38_gateway_v34_state_t *g;
+
+    g = &s->core.v34;
+    if (g->phase != GW_V34_UNCHECKED)
+        return;
+    /*endif*/
+    if (!v34_relay_possible(s))
+    {
+        span_log(&s->logging, SPAN_LOG_FLOW, "No V.34 relay (T.38 version %d, V.34 %s, ECM %s)\n",
+                 s->t38x.t38.t38_version,
+                 (s->core.supported_modems & T30_SUPPORT_V34HDX)  ?  "on"  :  "off",
+                 (s->core.ecm_allowed)  ?  "on"  :  "off");
+        g->phase = GW_V34_OFF;
+        return;
+    }
+    /*endif*/
+    /* Listen for ANSam, in case we are calling a V.8 answerer. If the T.38 side sends ANSam
+       instead, we become the answerer. */
+    v34_gw_v8_restart(s, true);
+    g->phase = GW_V34_WATCH;
+    g->watch_timer = milliseconds_to_samples(GW_V34_WATCH_TIME_MS);
+    span_log(&s->logging, SPAN_LOG_FLOW, "V.34 relay possible. Listening for ANSam\n");
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_send_v8(t38_gateway_state_t *s, int field_type, const char *msg)
+{
+    span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: %s %s to T.38\n", (field_type == T38_FIELD_CM_MESSAGE)  ?  "cm-message"  :  "jm-message", msg);
+    if (t38_core_send_data(&s->t38x.t38, T38_DATA_V8, field_type, (const uint8_t *) msg, strlen(msg), T38_PACKET_CATEGORY_CONTROL_DATA_END) < 0)
+        span_log(&s->logging, SPAN_LOG_WARNING, "T.38 send failed\n");
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_announce_rate(t38_gateway_state_t *s, int bit_rate, bool retrain)
+{
+    t38_gateway_v34_state_t *g;
+    char buf[12];
+
+    g = &s->core.v34;
+    if (bit_rate <= 0  ||  bit_rate == g->announced_rate)
+        return;
+    /*endif*/
+    if (retrain)
+    {
+        /* A rate change: the control channel retrained (T.38 10.3.6) */
+        t38_core_send_indicator(&s->t38x.t38, T38_IND_V34_CC_RETRAIN);
+        g->t38_tx_indicator = T38_IND_V34_CC_RETRAIN;
+    }
+    /*endif*/
+    /* v34-pri-rate: three IA5 digits, in units of 100 bits/s */
+    snprintf(buf, sizeof(buf), "%03d", bit_rate/100);
+    span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: v34-pri-rate %dbps to T.38%s\n", bit_rate, (retrain)  ?  " (retrain)"  :  "");
+    if (t38_core_send_data(&s->t38x.t38, T38_DATA_V34_PRI_RATE, T38_FIELD_V34RATE, (const uint8_t *) buf, 3, T38_PACKET_CATEGORY_CONTROL_DATA_END) < 0)
+        span_log(&s->logging, SPAN_LOG_WARNING, "T.38 send failed\n");
+    /*endif*/
+    g->announced_rate = bit_rate;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_t38_channel(t38_gateway_state_t *s, int data_type)
+{
+    t38_gateway_v34_state_t *g;
+    int ind;
+
+    /* Announce the channel the next data belongs to, if it changes */
+    g = &s->core.v34;
+    ind = (data_type == T38_DATA_V34_PRI_CH)  ?  T38_IND_V34_PRI_CHANNEL  :  T38_IND_V34_CNTL_CHANNEL_1200;
+    if (g->t38_tx_indicator != ind)
+    {
+        t38_core_send_indicator(&s->t38x.t38, ind);
+        g->t38_tx_indicator = ind;
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static int v34_gw_audio_rate(t38_gateway_state_t *s)
+{
+    v34_state_t *v;
+
+    /* The half-duplex primary channel rate both ends' MPh agreed */
+    v = &s->audio.modems.fast_modems.v34;
+    if (v->rx.hdx_rate_in_use > 0)
+        return 2400*v->rx.hdx_rate_in_use;
+    /*endif*/
+    /* Before the primary channel starts, both MPh sequences say what it will be */
+    if (v->rx.local_mph.max_data_rate > 0  &&  v->rx.mph.max_data_rate > 0)
+        return 2400*v34_choose_hdx_rate(&v->rx.local_mph, &v->rx.mph);
+    /*endif*/
+    return 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_apply_t38_rate(t38_gateway_state_t *s)
+{
+    t38_gateway_v34_state_t *g;
+    v34_state_t *v;
+    int n;
+
+    /* Never let the audio side run faster than the T.38 side can take. While V.34 runs, a lower
+       rate applies at the next primary channel resync (the recipient asks for it with PPh). */
+    g = &s->core.v34;
+    if (g->phase != GW_V34_ACTIVE  ||  g->t38_rate <= 0)
+        return;
+    /*endif*/
+    v = &s->audio.modems.fast_modems.v34;
+    n = g->t38_rate/2400;
+    if (n < 1)
+        n = 1;
+    /*endif*/
+    if (v->rx.hdx_rate_limit <= 0  ||  n < v->rx.hdx_rate_limit)
+    {
+        span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: audio primary channel limited to %dbps by the T.38 side\n", 2400*n);
+        v->rx.hdx_rate_limit = n;
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_purge_queue(t38_gateway_state_t *s)
+{
+    t38_gateway_hdlc_state_t *u;
+    int i;
+    int dt;
+
+    /* Drop any V.34 frames or indicators still queued for the audio side */
+    u = &s->core.hdlc_to_modem;
+    for (i = u->out;  i != u->in;  i = (i + 1)%T38_TX_HDLC_BUFS)
+    {
+        dt = u->buf[i].contents & 0xFF;
+        if (((u->buf[i].contents & FLAG_DATA)  &&  (dt == T38_DATA_V34_CC_1200  ||  dt == T38_DATA_V34_PRI_CH))
+            ||
+            ((u->buf[i].contents & FLAG_INDICATOR)  &&  (dt == T38_IND_V34_CNTL_CHANNEL_1200  ||  dt == T38_IND_V34_PRI_CHANNEL  ||  dt == T38_IND_V34_CC_RETRAIN)))
+        {
+            /* Make it a harmless no-signal indicator */
+            u->buf[i].contents = (T38_IND_NO_SIGNAL | FLAG_INDICATOR);
+            u->buf[i].len = 0;
+            u->buf[i].flags = 0;
+        }
+        /*endif*/
+    }
+    /*endfor*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_fallback(t38_gateway_state_t *s, const char *why)
+{
+    t38_gateway_v34_state_t *g;
+    int prev;
+
+    g = &s->core.v34;
+    prev = g->phase;
+    span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: no V.34 relay (%s). Carrying on with the V.17, V.29 and V.27ter relay\n", why);
+    g->phase = GW_V34_OFF;
+    g->v8_timer = 0;
+    g->v8_waiting = false;
+    v34_gw_purge_queue(s);
+    if (prev == GW_V34_V8_ANSWERER  ||  prev == GW_V34_ACTIVE)
+    {
+        /* The audio receiver was ours. Go back to the ordinary one. */
+        restart_rx_modem(s);
+    }
+    /*endif*/
+    if (prev == GW_V34_V8_ANSWERER  ||  (prev == GW_V34_V8_CALLER  &&  g->v8.proceed))
+    {
+        /* Our V.8 transmission stops. Let whatever the T.38 side queued go out. */
+        silence_gen_set(&s->audio.modems.silence_gen, 0);
+        fax_modems_set_tx_handler(&s->audio.modems, (span_tx_handler_t) &silence_gen, &s->audio.modems.silence_gen);
+        fax_modems_set_next_tx_handler(&s->audio.modems, (span_tx_handler_t) NULL, NULL);
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_set_rx_channel(t38_gateway_state_t *s, int channel)
+{
+    t38_gateway_v34_state_t *g;
+    hdlc_rx_state_t *t;
+
+    g = &s->core.v34;
+    t = &s->audio.modems.hdlc_rx;
+    /* A fresh HDLC receiver for each channel. A frame cut off at the change is lost, as it
+       would be at any carrier change. */
+    t->raw_bit_stream = 0;
+    t->len = 0;
+    t->num_bits = 0;
+    t->flags_seen = 0;
+    t->framing_ok_announced = false;
+    to_t38_buffer_init(&s->core.to_t38);
+    s->core.to_t38.crc = 0xFFFF;
+    g->rx_channel = channel;
+    if (channel == GW_CH_PRI)
+    {
+        s->t38x.current_tx_data_type = T38_DATA_V34_PRI_CH;
+        set_octets_per_data_packet(s, (v34_gw_audio_rate(s) > 0)  ?  v34_gw_audio_rate(s)  :  33600);
+    }
+    else
+    {
+        s->t38x.current_tx_data_type = T38_DATA_V34_CC_1200;
+        set_octets_per_data_packet(s, 1200);
+    }
+    /*endif*/
+    g->ones_run = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+/* Take the next whole frame for the audio side, consuming indicators on the way */
+static t38_gateway_hdlc_buf_t *v34_gw_peek_frame(t38_gateway_state_t *s, int *channel)
+{
+    t38_gateway_hdlc_state_t *u;
+    t38_gateway_hdlc_buf_t *b;
+    int dt;
+
+    u = &s->core.hdlc_to_modem;
+    while (u->out != u->in)
+    {
+        b = &u->buf[u->out];
+        dt = b->contents & 0xFF;
+        if ((b->contents & FLAG_DATA)  &&  (b->flags & HDLC_FLAG_FINISHED)  &&  (dt == T38_DATA_V34_CC_1200  ||  dt == T38_DATA_V34_PRI_CH))
+        {
+            *channel = (dt == T38_DATA_V34_PRI_CH)  ?  GW_CH_PRI  :  GW_CH_CC;
+            return b;
+        }
+        /*endif*/
+        if ((b->contents & FLAG_DATA)  &&  !(b->flags & HDLC_FLAG_FINISHED))
+            return NULL;
+        /*endif*/
+        /* An indicator, or something which is not V.34. The channel follows from the data. */
+        b->len = 0;
+        b->flags = 0;
+        b->contents = 0;
+        if (++u->out >= T38_TX_HDLC_BUFS)
+            u->out = 0;
+        /*endif*/
+    }
+    /*endwhile*/
+    return NULL;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_consume_frame(t38_gateway_state_t *s)
+{
+    t38_gateway_hdlc_state_t *u;
+
+    u = &s->core.hdlc_to_modem;
+    u->buf[u->out].len = 0;
+    u->buf[u->out].flags = 0;
+    u->buf[u->out].contents = 0;
+    if (++u->out >= T38_TX_HDLC_BUFS)
+        u->out = 0;
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_tidy_queue(t38_gateway_state_t *s)
+{
+    t38_gateway_hdlc_state_t *u;
+    int i;
+    int last_final;
+    int prev_final;
+    int dt;
+    int dropped;
+
+    /* The audio control channel is starting for the first time. The T.38 side may have
+       repeated a message (e.g. DIS) while the audio modems trained. Keep only the most
+       recent whole message, or the audio side would hear several answers to one question. */
+    u = &s->core.hdlc_to_modem;
+    last_final = -1;
+    prev_final = -1;
+    for (i = u->out;  i != u->in;  i = (i + 1)%T38_TX_HDLC_BUFS)
+    {
+        dt = u->buf[i].contents & 0xFF;
+        if ((u->buf[i].contents & FLAG_DATA)
+            &&
+            dt == T38_DATA_V34_CC_1200
+            &&
+            (u->buf[i].flags & HDLC_FLAG_FINISHED)
+            &&
+            u->buf[i].len >= 2
+            &&
+            (u->buf[i].buf[1] & 0x10))
+        {
+            prev_final = last_final;
+            last_final = i;
+        }
+        /*endif*/
+    }
+    /*endfor*/
+    if (prev_final < 0)
+        return;
+    /*endif*/
+    dropped = 0;
+    while (u->out != prev_final)
+    {
+        v34_gw_consume_frame(s);
+        dropped++;
+    }
+    /*endwhile*/
+    v34_gw_consume_frame(s);
+    dropped++;
+    span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: dropped %d queued entries repeated by the T.38 side while the audio side trained\n", dropped);
+}
+/*- End of function --------------------------------------------------------*/
+
+static bool v34_gw_drop_repeat(t38_gateway_state_t *s, t38_gateway_hdlc_buf_t *b)
+{
+    t38_gateway_v34_state_t *g;
+    bool final;
+
+    /* The T.38 side repeats a command when its T4 runs out. Through the gateway the audio
+       side's answer can take longer than that: the audio modems turn the line around, and
+       at a lower audio rate the image backs up. The V.34 control channel is full duplex, so
+       a repeat reaches the audio side after it has answered, or while it is answering, and
+       it answers twice. The T.38 side then sees an answer it does not expect. Drop a
+       message which starts like the last one, if the audio side has sent nothing since that
+       one went (it is still working on it), or if it is a phase B message the audio side has
+       only just answered. A repeat after that goes through, in case the first was really
+       lost. */
+    g = &s->core.v34;
+    final = (b->len >= 2  &&  (b->buf[1] & 0x10));
+    if (g->dropping)
+    {
+        /* The rest of a repeated message */
+        if (final)
+            g->dropping = false;
+        /*endif*/
+        v34_gw_consume_frame(s);
+        return true;
+    }
+    /*endif*/
+    if (g->last_first_len <= 0  ||  b->len != g->last_first_len  ||  memcmp(b->buf, g->last_first, b->len) != 0)
+        return false;
+    /*endif*/
+    if (g->answered)
+    {
+        /* Only the phase B messages (DIS, DTC, DCS and the frames before them) are repeated
+           this way. A response (MCF, CFR...), or a PPS after PPR, can rightly be the same
+           as the last one. */
+        switch (b->buf[2])
+        {
+        case T30_NSF:
+        case T30_CSI:
+        case T30_DIS:
+        case T30_NSC:
+        case T30_CIG:
+        case T30_DTC:
+        case T30_TSI:
+        case T30_TSI | 1:
+        case T30_NSS:
+        case T30_NSS | 1:
+        case T30_DCS:
+        case T30_DCS | 1:
+            break;
+        default:
+            return false;
+        }
+        /*endswitch*/
+        if (g->samples - g->answer_time >= milliseconds_to_samples(GW_V34_REPEAT_AFTER_ANSWER_MS))
+            return false;
+        /*endif*/
+    }
+    else
+    {
+        if (g->samples - g->last_first_time >= milliseconds_to_samples(GW_V34_REPEAT_UNANSWERED_MS))
+            return false;
+        /*endif*/
+    }
+    /*endif*/
+    span_log(&s->logging,
+             SPAN_LOG_FLOW,
+             "V34GW: dropped a repeated %s message from T.38. The audio side %s\n",
+             t30_frametype(b->buf[2]),
+             (g->answered)  ?  "has just answered it"  :  "is still answering it");
+    g->repeats_dropped++;
+    g->dropping = !final;
+    v34_gw_consume_frame(s);
+    return true;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_next_frame(t38_gateway_state_t *s)
+{
+    t38_gateway_v34_state_t *g;
+    t38_gateway_hdlc_buf_t *b;
+    int channel;
+
+    g = &s->core.v34;
+    if ((b = v34_gw_peek_frame(s, &channel)) == NULL)
+        return;
+    /*endif*/
+    if (channel == g->tx_channel)
+    {
+        if (channel == GW_CH_CC)
+        {
+            if (!g->in_group)
+            {
+                if (v34_gw_drop_repeat(s, b))
+                    return;
+                /*endif*/
+                /* The first frame of a message. Remember it, to spot a repeat. */
+                memcpy(g->last_first, b->buf, b->len);
+                g->last_first_len = b->len;
+                g->last_first_time = g->samples;
+                g->answered = false;
+            }
+            /*endif*/
+            g->in_group = !(b->len >= 2  &&  (b->buf[1] & 0x10));
+        }
+        /*endif*/
+        hdlc_tx_frame(&g->hdlc_tx, b->buf, b->len);
+        if ((b->flags & HDLC_FLAG_CORRUPT_CRC))
+            hdlc_tx_corrupt_frame(&g->hdlc_tx);
+        /*endif*/
+        g->frames[0][channel]++;
+        if (channel == GW_CH_CC  &&  b->len >= 3)
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: %s to audio on the control channel\n", t30_frametype(b->buf[2]));
+        /*endif*/
+        v34_gw_consume_frame(s);
+        return;
+    }
+    /*endif*/
+    if (channel == GW_CH_PRI)
+    {
+        if (!g->source)
+        {
+            span_log(&s->logging, SPAN_LOG_WARNING, "V34GW: primary channel data from T.38, but the audio side sends the image. Dropped\n");
+            v34_gw_consume_frame(s);
+            return;
+        }
+        /*endif*/
+        /* T.30 Annex F: ones on the control channel until the recipient is quiet, then the
+           primary channel */
+        g->pending = GW_PENDING_ONES;
+        return;
+    }
+    /*endif*/
+    /* A control channel frame, while we send the primary channel. The image is over. */
+    g->pending = GW_PENDING_CC;
+}
+/*- End of function --------------------------------------------------------*/
+
+static int v34_gw_get_bit(void *user_data)
+{
+    t38_gateway_state_t *s;
+    t38_gateway_v34_state_t *g;
+    v34_state_t *v;
+    int bit;
+
+    s = (t38_gateway_state_t *) user_data;
+    g = &s->core.v34;
+    v = &s->audio.modems.fast_modems.v34;
+    if (v->tx.stage != g->last_tx_stage)
+    {
+        g->last_tx_stage = v->tx.stage;
+        if (v->tx.stage == V34_TX_STAGE_HDX_CC_DATA  ||  v->tx.stage == V34_TX_STAGE_DATA)
+        {
+            /* The start of control channel or primary channel data. T.30 Annex F asks for at
+               least 2 flags before the first frame on the control channel. */
+            g->hold_hdlc = false;
+            g->cc_requested = false;
+            g->pending = GW_PENDING_NONE;
+            g->last8 = 0;
+            g->tx_channel = (v->tx.stage == V34_TX_STAGE_DATA)  ?  GW_CH_PRI  :  GW_CH_CC;
+            hdlc_tx_init(&g->hdlc_tx, false, 2, false, NULL, NULL);
+            hdlc_tx_flags(&g->hdlc_tx, (g->tx_channel == GW_CH_CC)  ?  4  :  20);
+            if (g->tx_channel == GW_CH_CC  &&  !g->tx_cc_started)
+            {
+                g->tx_cc_started = true;
+                v34_gw_tidy_queue(s);
+            }
+            /*endif*/
+        }
+        /*endif*/
+    }
+    /*endif*/
+    if (g->hold_hdlc)
+    {
+        /* The primary channel finishes its mapping frame before it turns off */
+        return 1;
+    }
+    /*endif*/
+    if (v->tx.stage != V34_TX_STAGE_HDX_CC_DATA  &&  v->tx.stage != V34_TX_STAGE_DATA)
+        return 1;
+    /*endif*/
+    if (g->send_ones)
+    {
+        if (v->tx.stage != V34_TX_STAGE_HDX_CC_DATA)
+            return 1;
+        /*endif*/
+        g->ones_sent++;
+        if ((g->far_quiet  &&  g->ones_sent >= GW_V34_ONES_FOR_PRIMARY)  ||  g->ones_sent >= 4000)
+        {
+            span_log(&s->logging,
+                     SPAN_LOG_FLOW,
+                     (g->far_quiet)  ?  "V34GW: recipient quiet after %d ones. Starting the primary channel\n"  :  "V34GW: recipient not heard to stop after %d ones. Starting the primary channel anyway\n",
+                     g->ones_sent);
+            g->send_ones = false;
+            g->hold_hdlc = true;
+            v34_half_duplex_change_mode(v, V34_HALF_DUPLEX_PRIMARY_CHANNEL);
+        }
+        /*endif*/
+        return 1;
+    }
+    /*endif*/
+    if (g->hdlc_tx.len == 0  &&  g->pending == GW_PENDING_NONE)
+        v34_gw_next_frame(s);
+    /*endif*/
+    if (g->pending != GW_PENDING_NONE  &&  g->hdlc_tx.len == 0  &&  (g->last8 & 0xFF) == 0x7E)
+    {
+        /* The HDLC stream breaks only at the end of a flag */
+        if (g->pending == GW_PENDING_ONES)
+        {
+            /* T.30 Annex F: ones on the control channel until the recipient is quiet, then
+               the primary channel */
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: image from T.38. Ones on the control channel\n");
+            g->send_ones = true;
+            g->ones_sent = 0;
+        }
+        else
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: control frame from T.38. Ending the primary channel\n");
+            if (v34_half_duplex_change_mode(v, V34_HALF_DUPLEX_CONTROL_CHANNEL) == 0)
+                g->hold_hdlc = true;
+            /*endif*/
+        }
+        /*endif*/
+        g->pending = GW_PENDING_NONE;
+        g->last8 = 0;
+        return 1;
+    }
+    /*endif*/
+    if ((bit = hdlc_tx_get_bit(&g->hdlc_tx)) < 0)
+        bit = 1;
+    /*endif*/
+    g->last8 = (g->last8 << 1) | bit;
+    return bit;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_put_bit(void *user_data, int bit)
+{
+    t38_gateway_state_t *s;
+    t38_gateway_v34_state_t *g;
+    v34_state_t *v;
+
+    s = (t38_gateway_state_t *) user_data;
+    g = &s->core.v34;
+    v = &s->audio.modems.fast_modems.v34;
+    if (bit < 0)
+    {
+        span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: audio V.34 rx status is %s (%d)\n", signal_status_to_str(bit), bit);
+        switch (bit)
+        {
+        case SIG_STATUS_CARRIER_UP:
+            /* The control channel is up (E seen), at the start or after a resync */
+            g->far_quiet = false;
+            if (!g->cc_up)
+                g->cc_up = true;
+            /*endif*/
+            span_log(&s->logging,
+                     SPAN_LOG_FLOW,
+                     "V34GW: audio control channel up, primary channel %dbps (in use %d, our MPh %d, far MPh %d)\n",
+                     v34_gw_audio_rate(s),
+                     2400*v->rx.hdx_rate_in_use,
+                     2400*v->rx.local_mph.max_data_rate,
+                     2400*v->rx.mph.max_data_rate);
+            if (g->rx_pri  ||  g->rx_channel != GW_CH_CC)
+            {
+                g->rx_pri = false;
+                v34_gw_set_rx_channel(s, GW_CH_CC);
+            }
+            /*endif*/
+            /* Tell the T.38 side the audio primary channel rate, so a T.38 source does not send
+               faster than the audio side can carry the image */
+            v34_gw_announce_rate(s, v34_gw_audio_rate(s), g->announced_rate > 0);
+            break;
+        case SIG_STATUS_CARRIER_DOWN:
+            if (v->rx.current_demodulator == V34_MODULATION_CC)
+            {
+                /* The far end's control channel has gone quiet */
+                g->far_quiet = true;
+            }
+            else if (g->rx_pri)
+            {
+                span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: audio primary channel ended\n");
+                g->rx_pri = false;
+                v34_gw_set_rx_channel(s, GW_CH_CC);
+            }
+            /*endif*/
+            break;
+        case SIG_STATUS_TRAINING_SUCCEEDED:
+            /* The primary channel is up (B1 received). The image follows. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: audio primary channel up at %dbps\n", v34_gw_audio_rate(s));
+            g->rx_pri = true;
+            v34_gw_set_rx_channel(s, GW_CH_PRI);
+            v34_gw_t38_channel(s, T38_DATA_V34_PRI_CH);
+            v34_gw_announce_rate(s, v34_gw_audio_rate(s), g->announced_rate > 0);
+            break;
+        case SIG_STATUS_TRAINING_FAILED:
+            span_log(&s->logging, SPAN_LOG_WARNING, "V34GW: audio V.34 training failed\n");
+            break;
+        }
+        /*endswitch*/
+        return;
+    }
+    /*endif*/
+    if (!g->source  &&  !g->rx_pri  &&  v->rx.current_demodulator == V34_MODULATION_CC)
+    {
+        /* T.30 Annex F: the source sends ones on the control channel before the image */
+        g->ones_run = (bit)  ?  g->ones_run + 1  :  0;
+        if (g->ones_run == GW_V34_ONES_FOR_PRIMARY)
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: audio control channel ones seen. Going quiet for the primary channel\n");
+            if (v34_half_duplex_change_mode(v, V34_HALF_DUPLEX_PRIMARY_CHANNEL) != 0)
+                g->ones_run = 0;
+            /*endif*/
+            return;
+        }
+        /*endif*/
+    }
+    /*endif*/
+    t38_hdlc_rx_put_bit(&s->audio.modems.hdlc_rx, bit);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_start(t38_gateway_state_t *s, bool source)
+{
+    t38_gateway_v34_state_t *g;
+    v34_state_t *v;
+    int bit_rate;
+
+    g = &s->core.v34;
+    bit_rate = 33600;
+    if (g->t38_rate > 0  &&  g->t38_rate < bit_rate)
+        bit_rate = g->t38_rate;
+    /*endif*/
+    bit_rate = (bit_rate/2400)*2400;
+    if (bit_rate < 2400)
+        bit_rate = 2400;
+    /*endif*/
+    span_log(&s->logging,
+             SPAN_LOG_FLOW,
+             "V34GW: starting V.34 half-duplex on the audio side as the %s %s, up to %dbps\n",
+             (g->calling)  ?  "calling"  :  "answering",
+             (source)  ?  "source"  :  "recipient",
+             bit_rate);
+    v = &s->audio.modems.fast_modems.v34;
+    v34_init(v, 3429, bit_rate, g->calling, false, v34_gw_get_bit, s, v34_gw_put_bit, s);
+    span_log_set_level(v34_get_logging_state(v), span_log_get_level(&s->logging));
+    span_log_set_tag(v34_get_logging_state(v), (source)  ?  "V.34 GW source"  :  "V.34 GW recipient");
+    span_log_set_message_handler(v34_get_logging_state(v), s->logging.span_message, s->logging.user_data);
+    v34_half_duplex_change_mode(v, (source)  ?  V34_HALF_DUPLEX_SOURCE  :  V34_HALF_DUPLEX_RECIPIENT);
+    g->phase = GW_V34_ACTIVE;
+    g->source = source;
+    g->cc_up = false;
+    g->tx_cc_started = false;
+    g->rx_pri = false;
+    g->send_ones = false;
+    g->hold_hdlc = false;
+    g->far_quiet = false;
+    g->cc_requested = false;
+    g->last_tx_stage = -1;
+    g->tx_channel = GW_CH_CC;
+    g->t38_tx_indicator = -1;
+    g->pending = GW_PENDING_NONE;
+    g->last8 = 0;
+    g->start_rate = bit_rate;
+    hdlc_tx_init(&g->hdlc_tx, false, 2, false, NULL, NULL);
+    /* Our own HDLC receiver. The control channel starts with only a couple of flags. */
+    hdlc_rx_init(&s->audio.modems.hdlc_rx, false, true, 2, NULL, s);
+    v34_gw_set_rx_channel(s, GW_CH_CC);
+    s->core.ecm_mode = true;
+    s->core.image_data_mode = true;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_v8_handler(void *user_data, v8_parms_t *result)
+{
+    t38_gateway_state_t *s;
+    t38_gateway_v34_state_t *g;
+    int cf;
+
+    s = (t38_gateway_state_t *) user_data;
+    g = &s->core.v34;
+    span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: V.8 %s\n", v8_status_to_str(result->status));
+    cf = result->jm_cm.call_function;
+    switch (result->status)
+    {
+    case V8_STATUS_V8_OFFERED:
+        /* CM from the audio side caller. Our answerer waits (gateway mode) for the T.38 side's JM. */
+        if (g->phase != GW_V34_V8_ANSWERER)
+            break;
+        /*endif*/
+        v8_log_supported_modulations(&g->v8, result->jm_cm.modulations);
+        if ((result->jm_cm.modulations & V8_MOD_V34HDX)  &&  (cf == V8_CALL_T30_TX  ||  cf == V8_CALL_T30_RX))
+        {
+            /* Profile 3 is a V.34 and G3 sending terminal, 4 a receiving one */
+            v34_gw_send_v8(s, T38_FIELD_CM_MESSAGE, (cf == V8_CALL_T30_TX)  ?  "3"  :  "4");
+            result->jm_cm.modulations &= v34_gw_modulations(s);
+            g->v8_waiting = true;
+            g->v8_timer = milliseconds_to_samples(GW_V34_JM_WAIT_MS);
+        }
+        else
+        {
+            /* Not V.34 FAX. Answer at once without V.34; the T.38 side times out on CM. */
+            result->jm_cm.modulations &= (v34_gw_modulations(s) & ~V8_MOD_V34HDX);
+            g->v8.proceed = true;
+        }
+        /*endif*/
+        break;
+    case V8_STATUS_V8_CALL:
+        if ((result->jm_cm.modulations & V8_MOD_V34HDX)  &&  (cf == V8_CALL_T30_TX  ||  cf == V8_CALL_T30_RX))
+        {
+            if (g->calling)
+            {
+                /* JM from the audio answerer. Accept on the T.38 side, with our rate limit. */
+                v34_gw_send_v8(s, T38_FIELD_JM_MESSAGE, "A0");
+            }
+            /*endif*/
+            /* The call function is the calling terminal's. If it sends, it is the source. */
+            v34_gw_start(s, (cf == V8_CALL_T30_TX) == g->calling);
+            if (g->calling)
+            {
+                /* We answer for the audio side on T.38: the highest rate we will run */
+                v34_gw_announce_rate(s, g->start_rate, false);
+            }
+            /*endif*/
+        }
+        else
+        {
+            if (g->calling  &&  g->t38_cm_profile)
+                v34_gw_send_v8(s, T38_FIELD_JM_MESSAGE, "N0");
+            /*endif*/
+            v34_gw_fallback(s, "V.8 agreed no V.34");
+        }
+        /*endif*/
+        break;
+    case V8_STATUS_FAX_CNG_TONE_RECEIVED:
+        break;
+    case V8_STATUS_NON_V8_CALL:
+    case V8_STATUS_FAILED:
+        if (g->phase == GW_V34_WATCH)
+        {
+            /* A plain answer tone (CED). Nothing to relay. */
+            g->phase = GW_V34_OFF;
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: answer tone without V.8\n");
+            break;
+        }
+        /*endif*/
+        if (g->calling  &&  g->t38_cm_profile)
+            v34_gw_send_v8(s, T38_FIELD_JM_MESSAGE, "N0");
+        /*endif*/
+        v34_gw_fallback(s, (result->status == V8_STATUS_FAILED)  ?  "V.8 failed"  :  "not a V.8 call");
+        break;
+    }
+    /*endswitch*/
+}
+/*- End of function --------------------------------------------------------*/
+
+/* The T.38 side sent the v8-ansam indicator. Returns true if we answer with V.8. */
+static bool v34_gw_ansam_from_t38(t38_gateway_state_t *s)
+{
+    t38_gateway_v34_state_t *g;
+
+    g = &s->core.v34;
+    v34_gw_check(s);
+    if (g->phase != GW_V34_WATCH)
+        return false;
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: v8-ansam from T.38. V.8 answerer on the audio side\n");
+    v34_gw_v8_restart(s, false);
+    g->phase = GW_V34_V8_ANSWERER;
+    return true;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_rx_v8_message(t38_gateway_state_t *s, int field_type, const uint8_t *buf, int len)
+{
+    t38_gateway_v34_state_t *g;
+    int p;
+
+    g = &s->core.v34;
+    switch (field_type)
+    {
+    case T38_FIELD_CM_MESSAGE:
+        if (len < 1  ||  g->phase != GW_V34_V8_CALLER  ||  g->t38_cm_profile)
+            break;
+        /*endif*/
+        p = buf[0];
+        g->t38_cm_profile = p;
+        g->v8_timer = 0;
+        if (p >= '3'  &&  p <= '6')
+        {
+            /* Send this CM on the audio side. Profiles 3 and 5 send, 4 and 6 receive. */
+            g->v8.result.jm_cm.call_function = (p == '3'  ||  p == '5')  ?  V8_CALL_T30_TX  :  V8_CALL_T30_RX;
+            g->v8.result.jm_cm.modulations = v34_gw_modulations(s);
+            g->v8.proceed = true;
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: CM for the audio side (%s)\n", v8_call_function_to_str(g->v8.result.jm_cm.call_function));
+        }
+        else
+        {
+            v34_gw_send_v8(s, T38_FIELD_JM_MESSAGE, "N1");
+            g->phase = GW_V34_OFF;
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: CM profile without V.34. No V.8 on the audio side\n");
+        }
+        /*endif*/
+        break;
+    case T38_FIELD_JM_MESSAGE:
+        if (len < 1  ||  g->phase != GW_V34_V8_ANSWERER  ||  !g->v8_waiting)
+            break;
+        /*endif*/
+        g->v8_waiting = false;
+        g->v8_timer = 0;
+        if (buf[0] != 'A')
+            g->v8.result.jm_cm.modulations &= ~V8_MOD_V34HDX;
+        /*endif*/
+        g->v8.proceed = true;
+        break;
+    }
+    /*endswitch*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_rx_rate(t38_gateway_state_t *s, int bit_rate)
+{
+    t38_gateway_v34_state_t *g;
+
+    g = &s->core.v34;
+    if (bit_rate <= 0)
+        return;
+    /*endif*/
+    if (g->t38_rate <= 0  ||  bit_rate < g->t38_rate)
+        g->t38_rate = bit_rate;
+    /*endif*/
+    v34_gw_apply_t38_rate(s);
+}
+/*- End of function --------------------------------------------------------*/
+
+/* A T.38 indicator. Returns true if the V.34 relay has dealt with it. */
+static bool v34_gw_rx_indicator(t38_gateway_state_t *s, int indicator)
+{
+    t38_gateway_v34_state_t *g;
+
+    g = &s->core.v34;
+    switch (indicator)
+    {
+    case T38_IND_V21_PREAMBLE:
+        /* The T.38 side went on with V.21. V.8 is over. */
+        if (g->phase == GW_V34_V8_ANSWERER  ||  g->phase == GW_V34_V8_CALLER)
+            v34_gw_fallback(s, "V.21 from T.38");
+        else if (g->phase == GW_V34_WATCH)
+            g->phase = GW_V34_OFF;
+        /*endif*/
+        break;
+    case T38_IND_V34_CC_RETRAIN:
+        span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: v34-CC-retrain from T.38. A new rate follows\n");
+        break;
+    }
+    /*endswitch*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_saw_control_frame(t38_gateway_state_t *s)
+{
+    t38_gateway_v34_state_t *g;
+
+    /* A T.30 frame on V.21. Whatever V.8 was doing, the call is ordinary G3 now. */
+    g = &s->core.v34;
+    if (g->phase == GW_V34_WATCH)
+        g->phase = GW_V34_OFF;
+    else if (g->phase == GW_V34_V8_ANSWERER  ||  g->phase == GW_V34_V8_CALLER)
+        v34_gw_fallback(s, "T.30 on V.21");
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_gw_timers(t38_gateway_state_t *s, int len)
+{
+    t38_gateway_v34_state_t *g;
+
+    g = &s->core.v34;
+    if (g->phase == GW_V34_WATCH  &&  (g->watch_timer -= len) <= 0)
+    {
+        span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: no ANSam heard. Stopped listening\n");
+        g->phase = GW_V34_OFF;
+    }
+    /*endif*/
+    if (g->v8_timer > 0  &&  (g->v8_timer -= len) <= 0)
+    {
+        g->v8_timer = 0;
+        if (g->phase == GW_V34_V8_ANSWERER  &&  g->v8_waiting)
+        {
+            /* No JM from the T.38 side. Answer the audio side without V.34. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: no jm-message from T.38. Answering CM without V.34\n");
+            g->v8_waiting = false;
+            g->v8.result.jm_cm.modulations &= ~V8_MOD_V34HDX;
+            g->v8.proceed = true;
+        }
+        else if (g->phase == GW_V34_V8_CALLER  &&  !g->v8.proceed)
+        {
+            /* No CM from the T.38 side. The audio answerer will give up on V.8 by itself. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: no cm-message from T.38\n");
+            g->phase = GW_V34_OFF;
+        }
+        /*endif*/
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+/* The tone detector only names ANSam/ after three phase reversal cycles. The
+   answerer's CM wait starts with its ANSam, and the CM has to come back
+   through both sides of the gateway, so we cannot wait that long. 2100Hz
+   with the 15Hz AM, lasting through one phase reversal, can only be ANSam or
+   ANSam/, and T.38 has one indicator for both. */
+static bool v34_gw_early_ansam(const modem_connect_tones_rx_state_t *t)
+{
+    if (!t->tone_on  ||  t->good_cycles < 2)
+        return false;
+    /*endif*/
+    return (t->am_level*15/256 > t->channel_level  ||  t->am_env_level*15.0f/256.0f > t->nb_level);
+}
+/*- End of function --------------------------------------------------------*/
+
+/* Returns true if the V.34 relay took the audio */
+static bool v34_gw_rx(t38_gateway_state_t *s, int16_t amp[], int len)
+{
+    t38_gateway_v34_state_t *g;
+
+    g = &s->core.v34;
+    v34_gw_check(s);
+    v34_gw_timers(s, len);
+    switch (g->phase)
+    {
+    case GW_V34_WATCH:
+        v8_rx(&g->v8, amp, len);
+        if (g->phase == GW_V34_WATCH
+            &&
+            !g->ansam_sent
+            &&
+            (g->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_ANSAM
+             ||
+             g->v8.result.modem_connect_tone == MODEM_CONNECT_TONES_ANSAM_PR
+             ||
+             v34_gw_early_ansam(&g->v8.ansam_rx)))
+        {
+            /* ANSam from the audio side answerer. Pass it on, and wait for the T.38 side's CM. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: ANSam heard on the audio side. v8-ansam to T.38\n");
+            g->ansam_sent = true;
+            t38_core_send_indicator(&s->t38x.t38, T38_IND_V8_ANSAM);
+            g->phase = GW_V34_V8_CALLER;
+            g->v8_timer = milliseconds_to_samples(GW_V34_CM_WAIT_MS);
+        }
+        /*endif*/
+        /* The ordinary receiver carries on too */
+        return false;
+    case GW_V34_V8_CALLER:
+        v8_rx(&g->v8, amp, len);
+        /* The answerer might give up on V.8, and send DIS. Keep listening for it. */
+        return (g->phase == GW_V34_ACTIVE);
+    case GW_V34_V8_ANSWERER:
+        v8_rx(&g->v8, amp, len);
+        return true;
+    case GW_V34_ACTIVE:
+        v34_rx(&s->audio.modems.fast_modems.v34, amp, len);
+        return true;
+    }
+    /*endswitch*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
+static bool v34_gw_rx_fillin(t38_gateway_state_t *s, int len)
+{
+    t38_gateway_v34_state_t *g;
+
+    g = &s->core.v34;
+    v34_gw_timers(s, len);
+    if (g->phase == GW_V34_ACTIVE)
+    {
+        v34_rx_fillin(&s->audio.modems.fast_modems.v34, len);
+        return true;
+    }
+    /*endif*/
+    return (g->phase == GW_V34_V8_ANSWERER);
+}
+/*- End of function --------------------------------------------------------*/
+
+/* Returns true if the V.34 relay made the audio */
+static bool v34_gw_tx(t38_gateway_state_t *s, int16_t amp[], int max_len, int *lenp)
+{
+    t38_gateway_v34_state_t *g;
+    v34_state_t *v;
+    t38_gateway_hdlc_buf_t *b;
+    int len;
+    int channel;
+
+    g = &s->core.v34;
+    v34_gw_check(s);
+    g->samples += max_len;
+    len = 0;
+    switch (g->phase)
+    {
+    case GW_V34_V8_CALLER:
+        if (!g->v8.proceed)
+            return false;
+        /*endif*/
+        /* Fall through */
+    case GW_V34_V8_ANSWERER:
+        len = v8_tx(&g->v8, amp, max_len);
+        break;
+    case GW_V34_ACTIVE:
+        v = &s->audio.modems.fast_modems.v34;
+        if (!g->v8_tx_done)
+        {
+            if ((len = v8_tx(&g->v8, amp, max_len)) < max_len)
+                g->v8_tx_done = true;
+            /*endif*/
+        }
+        /*endif*/
+        if (!g->source
+            &&
+            g->cc_up
+            &&
+            !g->rx_pri
+            &&
+            !g->cc_requested
+            &&
+            v->tx.current_modulator == V34_MODULATION_SILENCE
+            &&
+            v->rx.current_demodulator == V34_MODULATION_V34
+            &&
+            (b = v34_gw_peek_frame(s, &channel))
+            &&
+            channel == GW_CH_CC)
+        {
+            /* The recipient went quiet for a primary channel which has not come, and the
+               T.38 side has something to say. Retrain the control channel (V.34/12.8). */
+            span_log(&s->logging, SPAN_LOG_FLOW, "V34GW: control frame from T.38 while waiting for the primary channel\n");
+            g->cc_requested = true;
+            v34_half_duplex_change_mode(v, V34_HALF_DUPLEX_CONTROL_CHANNEL);
+        }
+        /*endif*/
+        if (g->v8_tx_done)
+            len += v34_tx(v, &amp[len], max_len - len);
+        /*endif*/
+        break;
+    default:
+        return false;
+    }
+    /*endswitch*/
+    if (len < max_len)
+    {
+        vec_zeroi16(&amp[len], max_len - len);
+        len = max_len;
+    }
+    /*endif*/
+    *lenp = len;
+    return true;
+}
+/*- End of function --------------------------------------------------------*/
+#endif
+
+static __inline__ bool is_control_data_type(int data_type)
+{
+    return (data_type == T38_DATA_V21  ||  data_type == T38_DATA_V34_CC_1200);
+}
+/*- End of function --------------------------------------------------------*/
+
+static __inline__ bool is_v34_data_type(int data_type)
+{
+    return (data_type == T38_DATA_V34_CC_1200  ||  data_type == T38_DATA_V34_PRI_CH);
+}
+/*- End of function --------------------------------------------------------*/
 
 static void tone_detected(void *user_data, int tone, int level, int delay)
 {
@@ -416,7 +1612,26 @@ static int set_next_tx_type(t38_gateway_state_t *s)
         fax_modems_set_rx_active(t, true);
         break;
     case T38_IND_V8_ANSAM:
-        t->tx_bit_rate = 300;
+#if defined(SPANDSP_SUPPORT_V34)
+        if (v34_gw_ansam_from_t38(s))
+        {
+            /* The V.8 answerer makes the audio from now on */
+            t->tx_bit_rate = 0;
+            silence_gen_set(&t->silence_gen, 0);
+            fax_modems_set_tx_handler(t, (span_tx_handler_t) &silence_gen, &t->silence_gen);
+            fax_modems_set_next_tx_handler(t, (span_tx_handler_t) NULL, NULL);
+            fax_modems_set_rx_active(t, true);
+            break;
+        }
+        /*endif*/
+#endif
+        /* No V.8 or V.34 relay on this call. Play CED, so a V.34 caller on the audio side
+           goes straight to V.21, rather than sending CM that cannot be answered. */
+        span_log(&s->logging, SPAN_LOG_FLOW, "V.8 ANSam indicator. Playing CED (no V.34 relay)\n");
+        t->tx_bit_rate = 0;
+        fax_modems_start_slow_modem(t, FAX_MODEM_CED_TONE_TX);
+        fax_modems_set_next_tx_handler(t, (span_tx_handler_t) NULL, NULL);
+        fax_modems_set_rx_active(t, true);
         break;
     case T38_IND_V8_SIGNAL:
         t->tx_bit_rate = 300;
@@ -457,7 +1672,7 @@ static void finalise_hdlc_frame(t38_gateway_state_t *s, int good_fcs)
     if (!good_fcs  ||  (hdlc_buf->flags & HDLC_FLAG_MISSING_DATA))
         hdlc_buf->flags |= HDLC_FLAG_CORRUPT_CRC;
     /*endif*/
-    if (s->core.hdlc_to_modem.in == s->core.hdlc_to_modem.out)
+    if (s->core.hdlc_to_modem.in == s->core.hdlc_to_modem.out  &&  !is_v34_data_type(hdlc_buf->contents & 0xFF))
     {
         /* This is the frame in progress at the output. */
         if ((hdlc_buf->flags & HDLC_FLAG_PROCEED_WITH_OUTPUT) == 0)
@@ -528,7 +1743,13 @@ static void edit_control_messages(t38_gateway_state_t *s, bool from_modem, uint8
         case T30_DIS:
             /* Make sure the V.8 capability doesn't pass through. If it
                did, two V.34 capable FAX machines might start some
-               V.8 re-negotiation. */
+               V.8 re-negotiation. Once V.34 is being relayed, it is
+               simply the truth. */
+#if defined(SPANDSP_SUPPORT_V34)
+            if (s->core.v34.phase == GW_V34_ACTIVE)
+                break;
+            /*endif*/
+#endif
             buf[3] &= ~DISBIT6;
             break;
         default:
@@ -646,6 +1867,47 @@ static void monitor_control_messages(t38_gateway_state_t *s,
         return;
     /*endif*/
     s->core.timed_mode = TIMED_MODE_IDLE;
+#if defined(SPANDSP_SUPPORT_V34)
+    if (s->core.v34.phase == GW_V34_ACTIVE)
+    {
+        if (from_modem)
+        {
+            s->core.v34.answered = true;
+            s->core.v34.answer_time = s->core.v34.samples;
+        }
+        /*endif*/
+        /* V.34 has no TCF, and its own receiver. Only count the pages. */
+        switch (buf[2] & 0xFE)
+        {
+        case T30_PPS:
+        case T30_EOP:
+        case T30_PRI_EOP:
+        case T30_EOM:
+        case T30_PRI_EOM:
+        case T30_EOS:
+        case T30_MPS:
+        case T30_PRI_MPS:
+            s->core.count_page_on_mcf = true;
+            break;
+        case T30_MCF:
+            if (s->core.count_page_on_mcf)
+            {
+                s->core.pages_confirmed++;
+                span_log(&s->logging, SPAN_LOG_FLOW, "Pages confirmed = %d\n", s->core.pages_confirmed);
+                s->core.count_page_on_mcf = false;
+            }
+            /*endif*/
+            break;
+        case T30_DCS:
+            s->core.ecm_mode = true;
+            s->core.image_data_mode = true;
+            break;
+        }
+        /*endswitch*/
+        return;
+    }
+    /*endif*/
+#endif
     switch (buf[2])
     {
     case T30_CFR:
@@ -924,6 +2186,9 @@ static int process_rx_indicator(t38_core_state_t *t, void *user_data, int indica
     }
     /*endif*/
 
+#if defined(SPANDSP_SUPPORT_V34)
+    v34_gw_rx_indicator(s, indicator);
+#endif
     u = &s->core.hdlc_to_modem;
     immediate = (u->in == u->out);
     if (u->buf[u->in].contents)
@@ -998,7 +2263,14 @@ static void process_hdlc_data(t38_gateway_state_t *s, int data_type, const uint8
        too slow to capture a whole frame before starting to pass it on.
        For the faster frames, take in the whole frame before sending it out. Also, there
        is no need to monitor, or modify, the contents of the faster frames. */
-    if (data_type == T38_DATA_V21)
+    if (data_type == T38_DATA_V34_CC_1200)
+    {
+        /* The V.34 control channel carries the T.30 messages. They go out whole. */
+        for (i = 1;  i <= len;  i++)
+            edit_control_messages(s, 0, hdlc_buf->buf, hdlc_buf->len + i);
+        /*endfor*/
+    }
+    else if (data_type == T38_DATA_V21)
     {
         for (i = 1;  i <= len;  i++)
             edit_control_messages(s, 0, hdlc_buf->buf, hdlc_buf->len + i);
@@ -1065,6 +2337,9 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
             break;
         }
         /*endswitch*/
+#if defined(SPANDSP_SUPPORT_V34)
+        v34_gw_rx_v8_message(s, field_type, buf, len);
+#endif
         return 0;
     case T38_DATA_V34_PRI_RATE:
         switch (field_type)
@@ -1074,6 +2349,9 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
             {
                 xx->t38.v34_rate = t38_v34rate_to_bps(buf, len);
                 span_log(&s->logging, SPAN_LOG_FLOW, "V.34 rate %d bps\n", xx->t38.v34_rate);
+#if defined(SPANDSP_SUPPORT_V34)
+                v34_gw_rx_rate(s, xx->t38.v34_rate);
+#endif
             }
             else
             {
@@ -1132,7 +2410,12 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
                 hdlc_buf = &s->core.hdlc_to_modem.buf[s->core.hdlc_to_modem.in];
             }
             /*endif*/
+#if defined(SPANDSP_SUPPORT_V34)
             if (data_type == T38_DATA_V21)
+                v34_gw_saw_control_frame(s);
+            /*endif*/
+#endif
+            if (is_control_data_type(data_type))
             {
                 if ((hdlc_buf->flags & HDLC_FLAG_MISSING_DATA) == 0)
                 {
@@ -1220,7 +2503,12 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
                 hdlc_buf = &s->core.hdlc_to_modem.buf[s->core.hdlc_to_modem.in];
             }
             /*endif*/
+#if defined(SPANDSP_SUPPORT_V34)
             if (data_type == T38_DATA_V21)
+                v34_gw_saw_control_frame(s);
+            /*endif*/
+#endif
+            if (is_control_data_type(data_type))
             {
                 if ((hdlc_buf->flags & HDLC_FLAG_MISSING_DATA) == 0)
                 {
@@ -1764,7 +3052,7 @@ static void hdlc_rx_status(hdlc_rx_state_t *t, int status)
     case SIG_STATUS_CARRIER_DOWN:
         if (t->framing_ok_announced)
         {
-            category = (s->t38x.current_tx_data_type == T38_DATA_V21)  ?  T38_PACKET_CATEGORY_CONTROL_DATA_END  :  T38_PACKET_CATEGORY_IMAGE_DATA_END;
+            category = is_control_data_type(s->t38x.current_tx_data_type)  ?  T38_PACKET_CATEGORY_CONTROL_DATA_END  :  T38_PACKET_CATEGORY_IMAGE_DATA_END;
             if (t38_core_send_data(&s->t38x.t38, s->t38x.current_tx_data_type, T38_FIELD_HDLC_SIG_END, NULL, 0, category) < 0)
                 span_log(&s->logging, SPAN_LOG_WARNING, "T.38 send failed\n");
             /*endif*/
@@ -1819,7 +3107,7 @@ static void rx_flag_or_abort(hdlc_rx_state_t *t)
                when the carrier actually drops. Lets just send T38_FIELD_HDLC_FCS_OK here. */
             if (t->len > 2)
             {
-                category = (s->t38x.current_tx_data_type == T38_DATA_V21)  ?  T38_PACKET_CATEGORY_CONTROL_DATA  :  T38_PACKET_CATEGORY_IMAGE_DATA;
+                category = is_control_data_type(s->t38x.current_tx_data_type)  ?  T38_PACKET_CATEGORY_CONTROL_DATA  :  T38_PACKET_CATEGORY_IMAGE_DATA;
                 if (t38_core_send_data(&s->t38x.t38, s->t38x.current_tx_data_type, T38_FIELD_HDLC_FCS_BAD, NULL, 0, category) < 0)
                     span_log(&s->logging, SPAN_LOG_WARNING, "T.38 send failed\n");
                 /*endif*/
@@ -1833,7 +3121,7 @@ static void rx_flag_or_abort(hdlc_rx_state_t *t)
         /* Hit HDLC flag */
         if (t->flags_seen >= t->framing_ok_threshold)
         {
-            category = (s->t38x.current_tx_data_type == T38_DATA_V21)  ?  T38_PACKET_CATEGORY_CONTROL_DATA  :  T38_PACKET_CATEGORY_IMAGE_DATA;
+            category = is_control_data_type(s->t38x.current_tx_data_type)  ?  T38_PACKET_CATEGORY_CONTROL_DATA  :  T38_PACKET_CATEGORY_IMAGE_DATA;
             if (t->len)
             {
                 /* This is not back-to-back flags */
@@ -1880,7 +3168,12 @@ static void rx_flag_or_abort(hdlc_rx_state_t *t)
                         t->rx_frames++;
                         t->rx_bytes += t->len - 2;
                         span_log(&s->logging, SPAN_LOG_FLOW, "HDLC frame type %s, CRC OK\n", t30_frametype(t->buffer[2]));
+#if defined(SPANDSP_SUPPORT_V34)
                         if (s->t38x.current_tx_data_type == T38_DATA_V21)
+                            v34_gw_saw_control_frame(s);
+                        /*endif*/
+#endif
+                        if (is_control_data_type(s->t38x.current_tx_data_type))
                         {
                             monitor_control_messages(s, true, t->buffer, t->len - 2);
                             if (s->core.real_time_frame_handler)
@@ -1930,8 +3223,15 @@ static void rx_flag_or_abort(hdlc_rx_state_t *t)
                     t38_core_send_indicator(&s->t38x.t38, set_slow_packetisation(s));
                     s->audio.modems.rx_signal_present = true;
                 }
+#if defined(SPANDSP_SUPPORT_V34)
+                else if (is_v34_data_type(s->t38x.current_tx_data_type))
+                {
+                    /* Say which V.34 channel the frames which follow belong to */
+                    v34_gw_t38_channel(s, s->t38x.current_tx_data_type);
+                }
+#endif
                 /*endif*/
-                if (s->t38x.in_progress_rx_indicator == T38_IND_CNG)
+                if (s->t38x.in_progress_rx_indicator == T38_IND_CNG  &&  !is_v34_data_type(s->t38x.current_tx_data_type))
                     set_next_tx_type(s);
                 /*endif*/
                 t->framing_ok_announced = true;
@@ -1999,7 +3299,7 @@ static void t38_hdlc_rx_put_bit(hdlc_rx_state_t *t, int new_bit)
         if ((t->len + HDLC_TRAMISSION_LAG_OCTETS) >= u->octets_per_data_packet)
         {
             /* We will have sent some of this frame already, so we need to send termination of this bad HDLC frame. */
-            category = (s->t38x.current_tx_data_type == T38_DATA_V21)  ?  T38_PACKET_CATEGORY_CONTROL_DATA  :  T38_PACKET_CATEGORY_IMAGE_DATA;
+            category = is_control_data_type(s->t38x.current_tx_data_type)  ?  T38_PACKET_CATEGORY_CONTROL_DATA  :  T38_PACKET_CATEGORY_IMAGE_DATA;
             if (t38_core_send_data(&s->t38x.t38, s->t38x.current_tx_data_type, T38_FIELD_HDLC_FCS_BAD, NULL, 0, category) < 0)
                 span_log(&s->logging, SPAN_LOG_WARNING, "T.38 send failed\n");
             /*endif*/
@@ -2039,7 +3339,7 @@ static void t38_hdlc_rx_put_bit(hdlc_rx_state_t *t, int new_bit)
     if (++t->len <= HDLC_TRAMISSION_LAG_OCTETS)
         return;
     /*endif*/
-    if (s->t38x.current_tx_data_type == T38_DATA_V21)
+    if (is_control_data_type(s->t38x.current_tx_data_type))
     {
         /* The V.21 control messages need to be monitored, and possibly corrupted, to manage the
            man-in-the-middle role of T.38 */
@@ -2049,7 +3349,7 @@ static void t38_hdlc_rx_put_bit(hdlc_rx_state_t *t, int new_bit)
     if (++u->data_ptr >= u->octets_per_data_packet)
     {
         bit_reverse(u->data, &t->buffer[t->len - HDLC_TRAMISSION_LAG_OCTETS - u->data_ptr], u->data_ptr);
-        category = (s->t38x.current_tx_data_type == T38_DATA_V21)  ?  T38_PACKET_CATEGORY_CONTROL_DATA  :  T38_PACKET_CATEGORY_IMAGE_DATA;
+        category = is_control_data_type(s->t38x.current_tx_data_type)  ?  T38_PACKET_CATEGORY_CONTROL_DATA  :  T38_PACKET_CATEGORY_IMAGE_DATA;
         if (t38_core_send_data(&s->t38x.t38, s->t38x.current_tx_data_type, T38_FIELD_HDLC_DATA, u->data, u->data_ptr, category) < 0)
             span_log(&s->logging, SPAN_LOG_WARNING, "T.38 send failed\n");
         /*endif*/
@@ -2183,6 +3483,11 @@ SPAN_DECLARE(int) t38_gateway_rx(t38_gateway_state_t *s, int16_t amp[], int len)
     for (i = 0;  i < len;  i++)
         amp[i] = dc_restore(&s->audio.modems.dc_restore, amp[i]);
     /*endfor*/
+#if defined(SPANDSP_SUPPORT_V34)
+    if (v34_gw_rx(s, amp, len))
+        return 0;
+    /*endif*/
+#endif
     if (s->audio.modems.rx_handler)
         s->audio.modems.rx_handler(s->audio.modems.rx_user_data, amp, len);
     /*endif*/
@@ -2213,6 +3518,11 @@ SPAN_DECLARE(int) t38_gateway_rx_fillin(t38_gateway_state_t *s, int len)
     /*endif*/
 #endif
     update_rx_timing(s, len);
+#if defined(SPANDSP_SUPPORT_V34)
+    if (v34_gw_rx_fillin(s, len))
+        return 0;
+    /*endif*/
+#endif
     /* TODO: handle the modems properly */
     s->audio.modems.rx_fillin_handler(s->audio.modems.rx_fillin_user_data, len);
     return 0;
@@ -2226,6 +3536,18 @@ SPAN_DECLARE(int) t38_gateway_tx(t38_gateway_state_t *s, int16_t amp[], int max_
     int required_len;
 
     required_len = max_len;
+#endif
+#if defined(SPANDSP_SUPPORT_V34)
+    if (v34_gw_tx(s, amp, max_len, &len))
+    {
+#if defined(LOG_FAX_AUDIO)
+        if (s->audio.modems.audio_tx_log >= 0)
+            write(s->audio.modems.audio_tx_log, amp, len*sizeof(int16_t));
+        /*endif*/
+#endif
+        return len;
+    }
+    /*endif*/
 #endif
     if ((len = s->audio.modems.tx_handler(s->audio.modems.tx_user_data, amp, max_len)) < max_len)
     {
@@ -2268,6 +3590,16 @@ SPAN_DECLARE(void) t38_gateway_get_transfer_statistics(t38_gateway_state_t *s, t
 {
     memset(t, 0, sizeof(*t));
     t->bit_rate = s->core.fast_bit_rate;
+#if defined(SPANDSP_SUPPORT_V34)
+    if (s->core.v34.phase == GW_V34_ACTIVE)
+    {
+        t->bit_rate = v34_gw_audio_rate(s);
+        if (t->bit_rate <= 0)
+            t->bit_rate = s->core.v34.start_rate;
+        /*endif*/
+    }
+    /*endif*/
+#endif
     t->error_correcting_mode = s->core.ecm_mode;
     t->pages_transferred = s->core.pages_confirmed;
 }
@@ -2393,6 +3725,12 @@ static int t38_gateway_t38_init(t38_gateway_state_t *t,
     t38_set_redundancy_control(&s->t38, T38_PACKET_CATEGORY_IMAGE_DATA, DATA_TX_COUNT);
     t38_set_redundancy_control(&s->t38, T38_PACKET_CATEGORY_IMAGE_DATA_END, DATA_END_TX_COUNT);
     return 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(size_t) t38_gateway_state_size(void)
+{
+    return sizeof(t38_gateway_state_t);
 }
 /*- End of function --------------------------------------------------------*/
 

@@ -81,6 +81,25 @@ SPAN_DECLARE(int) fax_tx(fax_state_t *s, int16_t *amp, int max_len);
 */
 SPAN_DECLARE(void) fax_set_transmit_on_idle(fax_state_t *s, int transmit_on_idle);
 
+/*! As the calling side, send V.8 CM after a plain answer tone (CED) as well as after ANSam
+    ("V.34 first"), and fall back to T.30 as soon as V.21 HDLC (DIS) is heard. Without this,
+    V.8 sends CM after ANSam only.
+    \brief Select CM after a plain answer tone.
+    \param s The FAX context.
+    \param on True to enable. */
+SPAN_DECLARE(void) fax_set_v8_cm_on_answer_tone(fax_state_t *s, bool on);
+#define SPANDSP_HAS_V8_CM_ON_ANS 1
+
+/*! Select whether a calling FAX, after V.8 has not happened (plain ANS, or no answer
+    tone), sends CI to start V.8 when the answering FAX's DIS has the V.8 capability bit
+    set (T.30 6.1.4). If the answerer does not answer the CI with ANSam, T.30 carries on
+    with its next DIS.
+    \brief Select CI on a DIS with the V.8 bit.
+    \param s The FAX context.
+    \param on True to send CI. */
+SPAN_DECLARE(void) fax_set_v8_ci_on_dis(fax_state_t *s, bool on);
+#define SPANDSP_HAS_V8_CI_ON_DIS 1
+
 /*! Select whether talker echo protection tone will be sent for the image modems.
     \brief Select whether TEP will be sent for the image modems.
     \param s The FAX context.
@@ -109,6 +128,24 @@ SPAN_DECLARE(logging_state_t *) fax_get_logging_state(fax_state_t *s);
            context is for an answering party.
     \return 0 for OK, else -1. */
 SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party);
+
+/*! Get the V.34 half-duplex rates of a call. T.30 reports the V.17/V.29/V.27ter rate in its
+    statistics (V.27ter 2400bps in a V.34 DCS), so a V.34 call must be reported from here.
+    \param s The FAX context.
+    \param data_rate The primary channel data rate of the last page sent or received in bps,
+           or before the first page the rate the MPh exchange chose. 0 if V.34 was not used.
+    \param control_rate The control channel rate, 1200 or 2400bps. 0 if V.34 was not used.
+    \return True if V.34 half-duplex was used (a primary channel rate is known). */
+SPAN_DECLARE(bool) fax_get_v34_rates(fax_state_t *s, int *data_rate, int *control_rate);
+#define SPANDSP_HAS_V34_RATES 1
+
+/*! Get the size of the fax_state_t as this library was built. A program that allocates
+    the structure itself (with SPANDSP_EXPOSE_INTERNAL_STRUCTURES, e.g. FreeSWITCH's
+    mod_spandsp) must check this against its own sizeof() before using the library: a
+    library built from newer private headers would otherwise overrun the allocation.
+    \return The size in bytes. */
+SPAN_DECLARE(size_t) fax_state_size(void);
+#define SPANDSP_HAS_STATE_SIZE 1
 
 /*! Initialise a FAX context.
     \brief Initialise a FAX context.

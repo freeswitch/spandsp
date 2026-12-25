@@ -83,6 +83,22 @@ SPAN_DECLARE(void) t38_terminal_set_tep_mode(t38_terminal_state_t *s, bool use_t
 */
 SPAN_DECLARE(void) t38_terminal_set_fill_bit_removal(t38_terminal_state_t *s, bool remove);
 
+/*! Set the V.34 primary channel rate a T.38 terminal works at, when V.34 is negotiated
+    over T.38 version 3 (default 33600bps).
+    \brief Set the V.34 primary channel rate.
+    \param s The T.38 context.
+    \param bit_rate The rate, in bits/s. */
+SPAN_DECLARE(void) t38_terminal_set_v34_rate(t38_terminal_state_t *s, int bit_rate);
+
+/*! Get V.34 over T.38 statistics.
+    \brief Get V.34 over T.38 statistics.
+    \param s The T.38 context.
+    \param pri_packets_tx The number of primary channel data packets sent.
+    \param pri_packets_rx The number of primary channel data packets received.
+    \param far_rate The far end's primary channel rate, from v34-pri-rate, or 0.
+    \return True if V.34 half-duplex is in use. */
+SPAN_DECLARE(int) t38_terminal_get_v34_stats(t38_terminal_state_t *s, int *pri_packets_tx, int *pri_packets_rx, int *far_rate);
+
 /*! Get a pointer to the T.30 engine associated with a termination mode T.38 context.
     \brief Get a pointer to the T.30 engine associated with a T.38 context.
     \param s The T.38 context.
@@ -113,6 +129,13 @@ SPAN_DECLARE(logging_state_t *) t38_terminal_get_logging_state(t38_terminal_stat
     \return 0 for OK, else -1. */
 SPAN_DECLARE(int) t38_terminal_restart(t38_terminal_state_t *s,
                                        bool calling_party);
+
+/*! Get the size of the t38_terminal_state_t as this library was built. A program that allocates
+    the structure itself (with SPANDSP_EXPOSE_INTERNAL_STRUCTURES, e.g. FreeSWITCH's
+    mod_spandsp) must check this against its own sizeof() before using the library: a
+    library built from newer private headers would otherwise overrun the allocation.
+    \return The size in bytes. */
+SPAN_DECLARE(size_t) t38_terminal_state_size(void);
 
 /*! \brief Initialise a termination mode T.38 context.
     \param s The T.38 context.

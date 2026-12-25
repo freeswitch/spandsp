@@ -51,6 +51,7 @@
 #include "spandsp/telephony.h"
 #include "spandsp/alloc.h"
 #include "spandsp/fast_convert.h"
+#include "spandsp/saturated.h"
 #include "spandsp/logging.h"
 #include "spandsp/bit_operations.h"
 #include "spandsp/bitstream.h"
@@ -146,12 +147,14 @@ static const tx_shaper_t *v34_tx_shapers[] =
 
 static const complex_sig_t zero = {TRAINING_SCALE(0.0f), TRAINING_SCALE(0.0f)};
 
+/* Point 0 of the quarter superconstellation (Figure 5/V.34), rotated clockwise by index*90 degrees.
+   This is the 4 point mapping used for TRN, J, J', MP and E (V.34/10.1.3.3 and 10.1.3.8). */
 static const complex_sig_t training_constellation_4[4] =
 {
-    {TRAINING_SCALE(-0.7071068f*TRAINING_AMP), TRAINING_SCALE(-0.7071068f*TRAINING_AMP)},   /* 225 degrees */
-    {TRAINING_SCALE(-0.7071068f*TRAINING_AMP), TRAINING_SCALE( 0.7071068f*TRAINING_AMP)},   /* 135 degrees */
     {TRAINING_SCALE( 0.7071068f*TRAINING_AMP), TRAINING_SCALE( 0.7071068f*TRAINING_AMP)},   /*  45 degrees */
-    {TRAINING_SCALE( 0.7071068f*TRAINING_AMP), TRAINING_SCALE(-0.7071068f*TRAINING_AMP)}    /* 315 degrees */
+    {TRAINING_SCALE( 0.7071068f*TRAINING_AMP), TRAINING_SCALE(-0.7071068f*TRAINING_AMP)},   /* 315 degrees */
+    {TRAINING_SCALE(-0.7071068f*TRAINING_AMP), TRAINING_SCALE(-0.7071068f*TRAINING_AMP)},   /* 225 degrees */
+    {TRAINING_SCALE(-0.7071068f*TRAINING_AMP), TRAINING_SCALE( 0.7071068f*TRAINING_AMP)}    /* 135 degrees */
 };
 
 static const complex_sig_t training_constellation_16[16] =
@@ -313,17 +316,41 @@ CC is 1200Hz at nominal
 static void tx_silence_init(v34_state_t *s, int duration);
 static void transmission_preamble_init(v34_state_t *s);
 static void info0_baud_init(v34_state_t *s);
+static bool fdx_info0_again(v34_state_t *s);
 static void initial_ab_not_ab_baud_init(v34_state_t *s);
 static void l1_l2_signal_init(v34_state_t *s);
 static void second_a_baud_init(v34_state_t *s);
-static void second_b_baud_init(v34_state_t *s);
+static void hdx_post_l2_tone_init(v34_state_t *s);
 static void info1_baud_init(v34_state_t *s);
 static void infoh_baud_init(v34_state_t *s);
 static void s_not_s_baud_init(v34_state_t *s);
 static void pp_baud_init(v34_state_t *s);
 static void trn_baud_init(v34_state_t *s);
+static void b1_baud_init(v34_state_t *s);
 static void mp_or_mph_baud_init(v34_state_t *s);
 static void e_baud_init(v34_state_t *s);
+static void cc_data_baud_init(v34_state_t *s);
+static void cc_turn_off_init(v34_state_t *s);
+static void pri_turn_off_init(v34_state_t *s);
+static void sh_baud_init_v(void *user_data);
+static complex_sig_t get_drain_baud(v34_state_t *s);
+static complex_sig_t get_hold_baud(v34_state_t *s);
+static void v34_tx_give_up(v34_state_t *s);
+static void pph_baud_init(v34_state_t *s);
+
+/* Control channel retrains (V.34/12.8) allowed before V.34 gives up on the line */
+/* 6s periods of AC with no answer, before giving up */
+#define V34_HDX_MAX_AC_PERIODS      20
+/* Times phase 3 may be started again because the recipient asked (V.34/12.3.3) */
+#define V34_HDX_MAX_P3_RETRIES      5
+#define V34_HDX_MAX_RETRAINS        5
+/* V.34/12.6: 3s at 600 baud */
+#define V34_HDX_CC_TIMEOUT          (3*600)
+
+/* Enough zero symbols to empty each pulse shaping filter */
+#define V34_TX_DRAIN_BAUDS          (V34_TX_FILTER_STEPS/2 + 1)
+#define V34_CC_TX_DRAIN_BAUDS       (V34_INFO_TX_FILTER_STEPS/2 + 1)
+static void prepare_mph(v34_state_t *s);
 
 /* Control channel startup routines */
 static void pph_baud_init(v34_state_t *s);
@@ -438,6 +465,7 @@ static void prepare_info1c(v34_state_t *s)
         s->tx.info1c.rate_data[i].use_high_carrier = false;
         s->tx.info1c.rate_data[i].pre_emphasis = 6;
         s->tx.info1c.rate_data[i].max_bit_rate = (s->tx.baud_rate >= i)  ?  ((s->tx.parms.max_bit_rate_code >> 1) + 1)  :  0;
+        s->rx.pri_high_carrier_table[i] = s->tx.info1c.rate_data[i].use_high_carrier;
     }
 }
 /*- End of function --------------------------------------------------------*/
@@ -451,7 +479,7 @@ static void prepare_info1a(v34_state_t *s)
 
     s->tx.info1a.use_high_carrier = false;
     s->tx.info1a.preemphasis_filter = 6;
-    s->tx.info1a.max_data_rate = s->tx.parms.max_bit_rate_code;
+    s->tx.info1a.max_data_rate = (s->tx.parms.max_bit_rate_code >> 1) + 1;
 
     s->tx.info1a.baud_rate_a_to_c = s->tx.baud_rate;
     s->tx.info1a.baud_rate_c_to_a = s->tx.baud_rate;
@@ -461,11 +489,34 @@ static void prepare_info1a(v34_state_t *s)
 static void prepare_infoh(v34_state_t *s)
 {
     s->tx.infoh.power_reduction = 0;
-    s->tx.infoh.length_of_trn = 30;
+    /* In 35ms steps. 20 gives 700ms of TRN. */
+    s->tx.infoh.length_of_trn = 20;
     s->tx.infoh.use_high_carrier = 0;
     s->tx.infoh.preemphasis_filter = 0;
-    s->tx.infoh.baud_rate = 14;
-    s->tx.infoh.trn16 = 0;
+    /* TODO: choose the symbol rate from the line probing results */
+    s->tx.infoh.baud_rate = s->tx.baud_rate;
+    if (s->tx.hdx_p3_retries >= 2)
+    {
+        static const int lower[] = {V34_BAUD_RATE_3200, V34_BAUD_RATE_3000, V34_BAUD_RATE_2400};
+        int i;
+
+        /* Phase 3 has failed more than once (V.34/12.3.3). Ask for a lower symbol rate
+           each time, one the source says it can do, in case the line cannot carry this
+           one. */
+        for (i = (s->tx.hdx_p3_retries - 2 < 2)  ?  s->tx.hdx_p3_retries - 2  :  2;  i < 3;  i++)
+        {
+            if (lower[i] < s->tx.baud_rate  &&  s->rx.far_capabilities.support_baud_rate_low_carrier[lower[i]])
+            {
+                s->tx.infoh.baud_rate = lower[i];
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - phase 3 failed %d times, asking for %d baud\n", s->tx.hdx_p3_retries, baud_rate_parameters[lower[i]].baud_rate);
+                break;
+            }
+            /*endif*/
+        }
+        /*endfor*/
+    }
+    /*endif*/
+    s->tx.infoh.trn16 = s->tx.infoh_request_trn16;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -738,7 +789,7 @@ static int mp_sequence_tx(v34_tx_state_t *s, mp_t *mp)
     bitstream_emit(&bs, &t);
     crc = 0xFFFF;
     len = (mp->type == 1)  ?  170  :  68;
-    for (i = 17;  i < len;  i += 17)
+    for (i = 18;  i < len;  i += 17)
         crc = crc_bit_block(s->txbuf, i, i + 15, crc);
     /*endfor*/
     /* 69:84/171:186    CRC. */
@@ -847,7 +898,7 @@ static int mph_sequence_tx(v34_tx_state_t *s, mph_t *mph)
     bitstream_emit(&bs, &t);
     crc = 0xFFFF;
     len = (mph->type == 1)  ?  170  :  68;
-    for (i = 17;  i < len;  i += 17)
+    for (i = 18;  i < len;  i += 17)
         crc = crc_bit_block(s->txbuf, i, i + 15, crc);
     /*endfor*/
     /* 69:84/171:186    CRC. */
@@ -995,7 +1046,7 @@ static void parse_primary_channel_bitstream(v34_tx_state_t *s)
     }
     /*endif*/
     span_log(s->logging,
-             SPAN_LOG_FLOW,
+             SPAN_LOG_DEBUG_3,
              "Tx - Parsed %p %8X - %X %X %X %X - %2X %2X %2X %2X %2X %2X %2X %2X\n",
              s,
              s->r0,
@@ -1014,7 +1065,7 @@ static void parse_primary_channel_bitstream(v34_tx_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
-static void shell_map(v34_tx_state_t *s)
+static void shell_map_core(int m, uint32_t r0, int mjk[8])
 {
     int32_t a;
     int32_t b;
@@ -1025,39 +1076,42 @@ static void shell_map(v34_tx_state_t *s)
     int32_t g;
     int32_t h;
     int32_t r[6];
-    int32_t t1;
+    int32_t t1 = 0;
     int32_t t2;
     const uint32_t *g2;
     const uint32_t *g4;
     const uint32_t *z8;
 
-    if (s->parms.m == 0)
+    if (m == 0)
     {
-        s->mjk[0] = 0;
-        s->mjk[1] = 0;
-        s->mjk[2] = 0;
-        s->mjk[3] = 0;
-        s->mjk[4] = 0;
-        s->mjk[5] = 0;
-        s->mjk[6] = 0;
-        s->mjk[7] = 0;
+        mjk[0] = 0;
+        mjk[1] = 0;
+        mjk[2] = 0;
+        mjk[3] = 0;
+        mjk[4] = 0;
+        mjk[5] = 0;
+        mjk[6] = 0;
+        mjk[7] = 0;
         return;
     }
     /*endif*/
-    g2 = g2s[s->parms.m];
-    g4 = g4s[s->parms.m];
-    z8 = z8s[s->parms.m];
+    g2 = g2s[m];
+    g4 = g4s[m];
+    z8 = z8s[m];
 
     /* TODO: This code comes directly from the equations in V.34. Can it be made faster? */
 
-    for (a = 1;  z8[a] <= s->r0;  a++)
+    /* When 2^K is exactly M^8 (M = 2 with K = 8, or M = 4 with K = 16), the largest
+       r0 is the last 8-tuple of all, which is beyond the end of the z8 table. Stop at
+       the largest possible total ring number, 8(M - 1). */
+    for (a = 1;  a <= 8*(m - 1)  &&  z8[a] <= r0;  a++)
         /*loop*/;
     /*endfor*/
     /* We are now at a ring which is too big, so step back one */
     a--;
 
     /* V.34/9-8 */
-    t2 = s->r0 - z8[a];
+    t2 = r0 - z8[a];
     for (b = -1;  t2 >= 0;  )
     {
         b++;
@@ -1106,80 +1160,135 @@ static void shell_map(v34_tx_state_t *s)
 
     h = (r[5] - g)/g2[d];
 
-    if (c < s->parms.m)
+    if (c < m)
     {
         /* V.34/9-17 */
-        s->mjk[0] = e;
-        s->mjk[1] = c - s->mjk[0];
+        mjk[0] = e;
+        mjk[1] = c - mjk[0];
     }
     else
     {
         /* V.34/9-18 */
-        s->mjk[1] = s->parms.m - 1 - e;
-        s->mjk[0] = c - s->mjk[1];
+        mjk[1] = m - 1 - e;
+        mjk[0] = c - mjk[1];
     }
     /*endif*/
 
-    if (b - c < s->parms.m)
+    if (b - c < m)
     {
         /* V.34/9-19 */
-        s->mjk[2] = f;
-        s->mjk[3] = b - c - s->mjk[2];
+        mjk[2] = f;
+        mjk[3] = b - c - mjk[2];
     }
     else
     {
         /* V.34/9-20 */
-        s->mjk[3] = s->parms.m - 1 - f;
-        s->mjk[2] = b - c - s->mjk[3];
+        mjk[3] = m - 1 - f;
+        mjk[2] = b - c - mjk[3];
     }
     /*endif*/
 
-    if (d < s->parms.m)
+    if (d < m)
     {
         /* V.34/9-21 */
-        s->mjk[4] = g;
-        s->mjk[5] = d - s->mjk[4];
+        mjk[4] = g;
+        mjk[5] = d - mjk[4];
     }
     else
     {
         /* V.34/9-22 */
-        s->mjk[5] = s->parms.m - 1 - g;
-        s->mjk[4] = d - s->mjk[5];
+        mjk[5] = m - 1 - g;
+        mjk[4] = d - mjk[5];
     }
     /*endif*/
 
-    if (a - b - d < s->parms.m)
+    if (a - b - d < m)
     {
         /* V.34/9-23 */
-        s->mjk[6] = h;
-        s->mjk[7] = a - b - d - s->mjk[6];
+        mjk[6] = h;
+        mjk[7] = a - b - d - mjk[6];
     }
     else
     {
         /* V.34/9-24 */
-        s->mjk[7] = s->parms.m - 1 - h;
-        s->mjk[6] = a - b - d - s->mjk[7];
+        mjk[7] = m - 1 - h;
+        mjk[6] = a - b - d - mjk[7];
     }
     /*endif*/
 }
 /*- End of function --------------------------------------------------------*/
 
-static complexi16_t v34_non_linear_encoder(complexi16_t *pre)
+static void shell_map(v34_tx_state_t *s)
 {
-    int32_t zeta;
-    int32_t x;
-    complexi16_t post;
+    shell_map_core(s->parms.m, s->r0, s->mjk);
+}
+/*- End of function --------------------------------------------------------*/
 
-    /* V.34/9.7 for the 0.3125 case */
-    /* 341/2048 is 1/6 */
-    zeta = ((((int32_t) pre->re*(int32_t) pre->re + (int32_t) pre->im*(int32_t) pre->im + 0x800) >> 12)*341 + 0x800) >> 12;
-    /* 15127/16384 is 0.92328 */
-    /* 19661/65536 is 6*6/120 */
-    x = (zeta*zeta + 0x2000) >> 14;
-    x = (zeta + ((x*19661) >> 16)*15127 + 0x4000) >> 14;
-    post.re = (int16_t) ((int32_t) pre->re*x >> 14);
-    post.im = (int16_t) ((int32_t) pre->im*x >> 14);
-    return post;
+/* The average power, in grid units, of the 2D points the mapper sends with these
+   parameters and random data. Both the transmitter and the receiver use this, so the
+   data mode signal is scaled the same way at both ends. V.34/10.1.3 says the average
+   power of B1 and data mode should match that of TRN. Precoding and the non-linear
+   encoder are not allowed for. */
+float v34_data_constellation_power(const v34_parameters_t *parms)
+{
+    static const int frames = 2048;
+    uint32_t seed;
+    uint32_t r0;
+    int mjk[8];
+    int counter;
+    int kk;
+    int n;
+    int i;
+    int j;
+    int idx;
+    double ring_power;
+    double total;
+
+    seed = 0x1234567;
+    counter = 0;
+    total = 0.0;
+    for (n = 0;  n < frames;  n++)
+    {
+        /* The SWP counter, as in V.34/8.2 */
+        if (n%parms->p == 0)
+            counter = 0;
+        /*endif*/
+        kk = parms->k;
+        counter += parms->r;
+        if (counter >= parms->p)
+            counter -= parms->p;
+        else if (parms->b > 12)
+            kk--;
+        /*endif*/
+        r0 = 0;
+        for (i = 0;  i < kk;  i++)
+        {
+            seed = seed*1103515245 + 12345;
+            r0 |= ((seed >> 16) & 1) << i;
+        }
+        /*endfor*/
+        if (parms->k)
+            shell_map_core(parms->m, r0, mjk);
+        else
+            memset(mjk, 0, sizeof(mjk));
+        /*endif*/
+        for (i = 0;  i < 8;  i++)
+        {
+            /* The Q bits are uniform, so average over all of them */
+            ring_power = 0.0;
+            for (j = 0;  j < (1 << parms->q);  j++)
+            {
+                idx = (mjk[i] << parms->q) + j;
+                ring_power += v34_superconstellation[idx][0]*v34_superconstellation[idx][0]
+                            + v34_superconstellation[idx][1]*v34_superconstellation[idx][1];
+            }
+            /*endfor*/
+            total += ring_power/(1 << parms->q);
+        }
+        /*endfor*/
+    }
+    /*endfor*/
+    return (float) (total/(8.0*frames));
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -1403,9 +1512,8 @@ SPAN_DECLARE(int) v34_get_mapping_frame(v34_tx_state_t *s, int16_t bits[16])
 
         /* Table 11/V.34 step 3/8, 9.6.2/V.34 items 1 and 2 */
         s->p = precoder_tx_filter(s);
-        if (s->use_non_linear_encoder)
-            s->p = v34_non_linear_encoder(&s->p);
-        /*endif*/
+        /* The non-linear encoder (V.34/9.7) works on x(n) as it is sent, and is applied
+           as the symbols are modulated. It does not affect the precoder. */
         c_prev = s->c;
         /* Table 11/V.34 step 3/8, 9.6.2/V.34 item 3 */
         s->c = quantize_tx(s, &s->p);
@@ -1435,8 +1543,8 @@ SPAN_DECLARE(int) v34_get_mapping_frame(v34_tx_state_t *s, int16_t bits[16])
         {
             y4321 = conv_encode_input[subsets[0]][subsets[1]];
             /* Table 11/V.34 step 9, 9.6.3.1/V.34 and 9.6.3.2/V.34 */
+            s->state = s->conv_encode_table[s->state][y4321];
             s->y0 = s->state & 1;
-            s->state = (*s->conv_encode_table)[s->state][y4321];
 //printf("Y4321 %d %d - %d %d %d\n", subsets[0], subsets[1], y4321, s->y0, s->state);
 //printf("WWW 0x%x 0x%x -> 0x%x\n", v0, y4321, s->state);
         }
@@ -1533,13 +1641,11 @@ static complex_sig_t get_info0_baud(v34_state_t *s)
     bit = get_data_bit(&s->tx);
     if (s->tx.txptr >= s->tx.txbits)
     {
-        /* Are we at the initial stage, where A or B comes next, or at the retry
-           stage, where we keep repeating INFO0 */
-        if (s->tx.stage == V34_TX_STAGE_INFO0)
-            initial_ab_not_ab_baud_init(s);
-        else
-            info0_baud_init(s);
-        /*endif*/
+        /* After INFO0, whether the first one or a repeat, tone A or B follows
+           (V.34/11.2.1.1.1, 11.2.1.2.1). A repeat used to send INFO0 again, and
+           again, for ever: nothing ever moved the retry stage on. The tone stages
+           send INFO0 again if the far end's INFO0 is still bad. */
+        initial_ab_not_ab_baud_init(s);
     }
     /*endif*/
     if (bit)
@@ -1563,6 +1669,41 @@ static void info0_baud_init(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+static bool fdx_info0_again(v34_state_t *s)
+{
+    /* Full duplex phase 2 (V.34/11.2.1.1.1, 11.2.1.2.1): send INFO0 again if the far end's
+       INFO0 failed, or its tone came with no good INFO0, or it sent INFO0 again without
+       acknowledging ours (bit 28), so it did not get ours. The event is used up here, or
+       the next tone stage would see it again at once, and INFO0 would never stop. */
+    if (s->rx.received_event == V34_EVENT_INFO0_BAD
+        ||
+        (s->rx.received_event == V34_EVENT_TONE_SEEN  &&  !s->rx.hdx_info0_seen)
+        ||
+        s->rx.hdx_info0_repeat_req)
+    {
+        /* A good INFO0 that asks for ours again still counts as received, so the tone
+           stage that follows our INFO0 can go on from it */
+        if (s->rx.received_event != V34_EVENT_INFO0_OK)
+            s->rx.received_event = V34_EVENT_NONE;
+        /*endif*/
+        s->rx.hdx_info0_repeat_req = false;
+        s->tx.info0_acknowledgement = s->rx.hdx_info0_seen;
+        if (++s->tx.hdx_info0_repeats > 10)
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - INFO0 exchange failed after %d repeats\n", s->tx.hdx_info0_repeats - 1);
+            v34_tx_give_up(s);
+            return true;
+        }
+        /*endif*/
+        span_log(&s->logging, SPAN_LOG_FLOW, "Tx - INFO0 again (%d)\n", s->tx.hdx_info0_repeats);
+        info0_baud_init(s);
+        return true;
+    }
+    /*endif*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
 static complex_sig_t get_initial_fdx_a_not_a_baud(v34_state_t *s)
 {
     /* Answering side */
@@ -1579,6 +1720,10 @@ static complex_sig_t get_initial_fdx_a_not_a_baud(v34_state_t *s)
         break;
     case V34_TX_STAGE_FIRST_A:
         /* Continue sending pure tone until we see an INFO0c message (V.34/11.2.1.2.3) */
+        /* Go back to sending INFO0a until we get a clean INFO0c, if need be */
+        if (fdx_info0_again(s))
+            break;
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_INFO0_OK)
         {
             /* First reversal seen - send a phase reversal back */
@@ -1586,17 +1731,15 @@ static complex_sig_t get_initial_fdx_a_not_a_baud(v34_state_t *s)
             s->tx.tone_duration = 1;
             s->tx.stage = V34_TX_STAGE_FIRST_NOT_A;
         }
-        else if (s->rx.received_event == V34_EVENT_INFO0_BAD
-                 ||
-                 s->rx.received_event == V34_EVENT_TONE_SEEN)
-        {
-            /* Go back to sending INFO0a until we get a clean INFO0c */
-            info0_baud_init(s);
-        }
         /*endif*/
         break;
     case V34_TX_STAGE_FIRST_NOT_A:
         /* Send phase reversed pure tone until we see another phase reversal */
+        /* The far end sent INFO0 again without acknowledging ours (V.34/11.2.1.1.1,
+           11.2.1.2.1): it never got ours, so it will not answer our tone. Send it again. */
+        if (fdx_info0_again(s))
+            break;
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_REVERSAL_1)
         {
             /* Second reversal seen - wait 40+=1ms */
@@ -1607,6 +1750,11 @@ static complex_sig_t get_initial_fdx_a_not_a_baud(v34_state_t *s)
         break;
     case V34_TX_STAGE_FIRST_NOT_A_REVERSAL_SEEN:
         /* Continue sending phase reversed pure tone for 40+-1ms */
+        /* TODO: counted from when our receiver reports the reversal, which is 2 bauds
+           (3.3ms) after it, since c029fa0 waits for steady tone, and without the filter
+           delays, so this is outside 40+-1ms, and the far end's round trip estimate is
+           that much long. Taking 2 off made one marginal phase 3 case fail
+           (v34_tests -m 5, 147ms each way, 3200 baud); fix with proper line timing. */
         if (++s->tx.tone_duration == 24)
         {
             /* 40ms has passed - send another reversal back */
@@ -1638,21 +1786,23 @@ static complex_sig_t get_initial_fdx_b_not_b_baud(v34_state_t *s)
     {
     case V34_TX_STAGE_FIRST_B:
         /* Send pure tone (V.34/11.2.1.1.1) */
+        /* Go back to sending INFO0c until we get a clean INFO0a, if need be */
+        if (fdx_info0_again(s))
+            break;
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_INFO0_OK)
         {
             s->tx.stage = V34_TX_STAGE_FIRST_B_INFO_SEEN;
-        }
-        else if (s->rx.received_event == V34_EVENT_INFO0_BAD
-                 ||
-                 s->rx.received_event == V34_EVENT_TONE_SEEN)
-        {
-            /* Go back to sending INFO0c until we get a clean INFO0a */
-            info0_baud_init(s);
         }
         /*endif*/
         break;
     case V34_TX_STAGE_FIRST_B_INFO_SEEN:
         /* Continue sending pure tone (V.34/11.2.1.1.1) */
+        /* The far end sent INFO0 again without acknowledging ours (V.34/11.2.1.1.1,
+           11.2.1.2.1): it never got ours, so it will not answer our tone. Send it again. */
+        if (fdx_info0_again(s))
+            break;
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_REVERSAL_1)
         {
             /* First reversal seen - continue sending pure tone for 40+-1ms */
@@ -1663,6 +1813,11 @@ static complex_sig_t get_initial_fdx_b_not_b_baud(v34_state_t *s)
         break;
     case V34_TX_STAGE_FIRST_NOT_B_WAIT:
         /* Continue sending pure tone for 40+-1ms (V.34/11.2.1.1.3) */
+        /* TODO: counted from when our receiver reports the reversal, which is 2 bauds
+           (3.3ms) after it, since c029fa0 waits for steady tone, and without the filter
+           delays, so this is outside 40+-1ms, and the far end's round trip estimate is
+           that much long. Taking 2 off made one marginal phase 3 case fail
+           (v34_tests -m 5, 147ms each way, 3200 baud); fix with proper line timing. */
         if (++s->tx.tone_duration == 24)
         {
             /* 40ms has passed - send a phase reversal back */
@@ -1748,80 +1903,356 @@ static complex_sig_t get_initial_fdx_b_not_b_baud(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
-static complex_sig_t get_initial_hdx_a_not_a_baud(v34_state_t *s)
+static __inline__ bool hdx_is_source(v34_state_t *s)
 {
-    /* Answering side */
+    return (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE);
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_hdx_info0_repeat_baud(v34_state_t *s)
+{
+    int bit;
+    complex_sig_t last;
+
+    /* Half-duplex phase 2 error recovery (V.34/12.2.1.3.1, 12.2.1.4.1, 12.2.2.3.1 and
+       12.2.2.4.1): INFO0 over and over, until we have the far end's INFO0, and know it has
+       ours, from bit 28 of its INFO0 or from its tone. Then finish the INFO0 in progress,
+       and carry on with our tone, as after the first INFO0. */
+    bit = get_data_bit(&s->tx);
+    if (s->tx.txptr >= s->tx.txbits)
+    {
+        if (s->rx.hdx_info0_seen  &&  (s->rx.info0_acknowledgement  ||  s->rx.hdx_far_tone_seen))
+        {
+            span_log(&s->logging,
+                     SPAN_LOG_FLOW,
+                     "Tx - INFO0 exchanged after %d repeats (far end %s), tone follows\n",
+                     s->tx.hdx_info0_repeats,
+                     (s->rx.info0_acknowledgement)  ?  "acknowledged ours"  :  "sent its tone");
+            /* The far end's tone reversal may already have come during our last INFO0.
+               As the source, the recipient's reversal (V.34/12.2.1.1.2, 12.2.2.2.2) comes
+               50ms into the tone it took as our acknowledgement. Keep it, or we would miss
+               it, take the start of its INFOh for the reversal instead, and L1/L2 would
+               come too late for the recipient, which then finds no S (seen on PSTN
+               calls with 150ms each way). As the recipient, the source's reversal
+               (V.34/12.2.1.2.4, 12.2.2.1.4) has already moved the receiver on to L1/L2:
+               leave it there, and go to waiting for L2 below. Putting it back to tone
+               loses L1/L2, and the start of L1 is then taken for a second reversal (seen
+               on PSTN calls with 400ms to 700ms each way). */
+            if (hdx_is_source(s)
+                ||
+                (s->rx.received_event != V34_EVENT_REVERSAL_1  &&  s->rx.received_event != V34_EVENT_L2_SEEN))
+            {
+                s->rx.stage = (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
+                if (s->rx.received_event != V34_EVENT_REVERSAL_1)
+                    s->rx.received_event = V34_EVENT_INFO0_OK;
+                /*endif*/
+                s->rx.persistence1 = 0;
+                s->rx.persistence2 = 0;
+            }
+            /*endif*/
+            s->rx.hdx_far_tone_seen = false;
+            s->rx.hdx_info0_repeat_req = false;
+            last = s->tx.lastbit;
+            initial_ab_not_ab_baud_init(s);
+            /* Keep the phase of the carrier, so the start of the tone is not a reversal */
+            s->tx.lastbit = last;
+            if (!hdx_is_source(s)
+                &&
+                (s->rx.received_event == V34_EVENT_REVERSAL_1  ||  s->rx.received_event == V34_EVENT_L2_SEEN))
+            {
+                /* As the recipient, the source has already reversed its tone and is sending
+                   L1/L2, so it has acted on our tone. Do not send tone over its L1/L2, but go
+                   quiet and wait for L2 to end, as after our own reversal
+                   (V.34/12.2.1.2.5, 12.2.2.1.5). */
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - the source's tone reversal came during our last INFO0, so wait for L2\n");
+                s->tx.stage = V34_TX_STAGE_HDX_WAIT_L2;
+                s->tx.tone_duration = 0;
+            }
+            /*endif*/
+        }
+        else
+        {
+            s->tx.hdx_info0_repeats++;
+            s->tx.info0_acknowledgement = s->rx.hdx_info0_seen;
+            s->tx.txbits = info0_sequence_tx(&s->tx);
+            s->tx.txbits = (s->tx.txbits + 7) & ~7;
+            s->tx.txptr = 0;
+        }
+        /*endif*/
+    }
+    /*endif*/
+    if (bit)
+        s->tx.lastbit.re = -s->tx.lastbit.re;
+    /*endif*/
+    return s->tx.lastbit;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_info0_repeat_init(v34_state_t *s, const char *why)
+{
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - %s, so INFO0 again (V.34/12.2.%d.%d.1)\n", why, (hdx_is_source(s) == s->calling_party)  ?  1  :  2, (s->calling_party)  ?  3  :  4);
+    s->tx.hdx_info0_repeats++;
+    /* Bit 28 says whether we have the far end's INFO0 */
+    s->tx.info0_acknowledgement = s->rx.hdx_info0_seen;
+    s->tx.txbits = info0_sequence_tx(&s->tx);
+    s->tx.txbits = (s->tx.txbits + 7) & ~7;
+    s->tx.txptr = 0;
+    s->tx.current_modulator = V34_MODULATION_CC;
+    s->tx.stage = V34_TX_STAGE_HDX_INFO0_REPEAT;
+    s->tx.current_getbaud = get_hdx_info0_repeat_baud;
+    s->tx.tone_duration = 0;
+    /* Look for the far end's INFO0 (again), and then its tone */
+    s->rx.hdx_info0_repeat_req = false;
+    s->rx.hdx_far_tone_seen = false;
+    s->rx.hdx_info0_tone_run = 0;
+    if (s->rx.received_event == V34_EVENT_INFO0_BAD)
+        s->rx.received_event = V34_EVENT_NONE;
+    /*endif*/
+    s->rx.stage = (!s->rx.hdx_info0_seen)  ?  V34_RX_STAGE_INFO0  :  (s->calling_party)  ?  V34_RX_STAGE_TONE_A  :  V34_RX_STAGE_TONE_B;
+    s->rx.target_bits = 49 - (4 + 8 + 4);
+    s->rx.persistence1 = 0;
+    s->rx.persistence2 = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static bool hdx_info0_trouble(v34_state_t *s)
+{
+    /* Before L1/L2, either our INFO0 failed (or never came) at the far end, which then
+       repeats its INFO0 without acknowledging ours, or the far end's failed here */
+    if (s->rx.hdx_info0_repeat_req)
+    {
+        hdx_info0_repeat_init(s, "the far end did not get our INFO0");
+        return true;
+    }
+    /*endif*/
+    if (!s->rx.hdx_info0_seen  &&  s->rx.received_event == V34_EVENT_INFO0_BAD)
+    {
+        hdx_info0_repeat_init(s, "the far end's INFO0 was not received");
+        return true;
+    }
+    /*endif*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_hdx_tone_baud(v34_state_t *s)
+{
+    /* Half-duplex phase 2 (V.34/12.2). The source modem is the one which sends L1/L2 and
+       later S, S-bar, PP and TRN. The recipient sends INFOh. The call modem uses tone B
+       and the answer modem tone A, whichever is the source. Tone durations are counted
+       in bauds of the 600 baud control channel modulator. */
     switch (s->tx.stage)
     {
-    case V34_TX_STAGE_HDX_INITIAL_A:
-        /* Send pure tone (V.34/12.2.1.2.1) */
-        if (++s->tx.tone_duration == 30)
+    case V34_TX_STAGE_HDX_FIRST_TONE:
+        if (hdx_info0_trouble(s))
+            return get_hdx_info0_repeat_baud(s);
+        /*endif*/
+        ++s->tx.tone_duration;
+        if (hdx_is_source(s))
         {
-            /* 50ms minimum A period has passed - accept an incoming INFO0c */
-            s->tx.stage = V34_TX_STAGE_HDX_FIRST_A;
+            /* V.34/12.2.1.1.2 and 12.2.2.2.2: after INFO0 has been received, wait for the
+               recipient's tone phase reversal */
+            if (s->rx.received_event == V34_EVENT_REVERSAL_1)
+            {
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - recipient's tone reversal seen\n");
+                s->tx.tone_duration = 0;
+                s->tx.stage = V34_TX_STAGE_HDX_REVERSAL_DELAY;
+            }
+            /*endif*/
+        }
+        else
+        {
+            /* After an INFO0 repeat, the source may already have reversed its tone and be
+               sending L1/L2: it took an earlier reversal of ours, before we went round the
+               repeat (V.34/12.2.1.4.1, 12.2.2.4.1). Reversing again now would put tone over
+               its L1/L2, and our reversal would look like a probing restart to it. Go quiet
+               and wait for L2, as after our own reversal (V.34/12.2.1.2.5, 12.2.2.1.5).
+               Otherwise, V.34/12.2.1.2.3 and 12.2.2.1.3: when INFO0 has been received and
+               our tone has been sent for at least 50ms, reverse its phase. */
+            if (s->tx.hdx_info0_repeats > 0
+                &&
+                (s->rx.received_event == V34_EVENT_REVERSAL_1  ||  s->rx.received_event == V34_EVENT_L2_SEEN))
+            {
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - the source's tone reversal came before ours, so wait for L2\n");
+                s->tx.tone_duration = 0;
+                s->tx.stage = V34_TX_STAGE_HDX_WAIT_L2;
+            }
+            else if (s->rx.hdx_info0_seen  &&  s->rx.hdx_far_tone_seen  &&  s->tx.tone_duration >= 30)
+            {
+                s->tx.lastbit.re = -s->tx.lastbit.re;
+                s->tx.tone_duration = 0;
+                s->tx.stage = V34_TX_STAGE_HDX_REVERSED_TONE;
+            }
+            /*endif*/
         }
         /*endif*/
         break;
-    case V34_TX_STAGE_HDX_FIRST_A:
-        /* Continue sending pure tone until we see an INFO0c message (V.34/12.2.1.2.3) */
-        if (s->rx.received_event == V34_EVENT_INFO0_OK)
+    case V34_TX_STAGE_HDX_REVERSAL_DELAY:
+        if (hdx_is_source(s)  &&  s->rx.hdx_info0_repeat_req)
         {
-            /* First reversal seen - send a phase reversal back */
+            hdx_info0_repeat_init(s, "the recipient is sending INFO0 again, so it did not get ours");
+            return get_hdx_info0_repeat_baud(s);
+        }
+        /*endif*/
+        /* V.34/12.2.1.1.3 and 12.2.2.2.3: wait 40+-10ms, then reverse. The reversal
+           reaches the line half the pulse shaping filter (4 symbols) after it is sent. */
+        /* Our receiver now waits 2 steady bits after the recipient's reversal before
+           reporting it, so 2 bauds less here */
+        if (++s->tx.tone_duration >= 24 - 2 - V34_INFO_TX_FILTER_STEPS/2)
+        {
             s->tx.lastbit.re = -s->tx.lastbit.re;
-            s->tx.tone_duration = 1;
-            s->tx.stage = V34_TX_STAGE_HDX_FIRST_NOT_A;
-        }
-        else if (s->rx.received_event == V34_EVENT_INFO0_BAD
-                 ||
-                 s->rx.received_event == V34_EVENT_TONE_SEEN)
-        {
-            /* Go back to sending INFO0a until we get a clean INFO0c */
-            info0_baud_init(s);
-        }
-        /*endif*/
-        break;
-    case V34_TX_STAGE_HDX_FIRST_NOT_A:
-        /* Send phase reversed pure tone for 10ms (V.34/12.2.1.2.3) */
-        if (++s->tx.tone_duration == 6)
-        {
-            /* 10ms has passed - send silence */
             s->tx.tone_duration = 0;
-            s->tx.stage = V34_TX_STAGE_HDX_FIRST_A_SILENCE;
+            s->tx.stage = V34_TX_STAGE_HDX_REVERSED_TONE;
         }
         /*endif*/
         break;
-    case V34_TX_STAGE_HDX_FIRST_A_SILENCE:
-        /* Send silence, as we wait for L2 (V.34/12.2.1.2.3) */
+    case V34_TX_STAGE_HDX_REVERSED_TONE:
+        /* 10ms of tone after the phase reversal */
+        if (++s->tx.tone_duration >= 6)
+        {
+            s->tx.tone_duration = 0;
+            if (hdx_is_source(s))
+            {
+                /* Then L1 and L2 */
+                l1_l2_signal_init(s);
+            }
+            else
+            {
+                /* Then silence while L1 and L2 are received */
+                s->tx.stage = V34_TX_STAGE_HDX_WAIT_L2;
+            }
+            /*endif*/
+        }
+        /*endif*/
+        break;
+    case V34_TX_STAGE_HDX_WAIT_L2:
+        /* V.34/12.2.1.2.5 and 12.2.2.1.5: receive L1 for 160ms and L2 for no more than
+           500ms, then send tone again */
+        if (s->rx.received_event != V34_EVENT_REVERSAL_1
+            &&
+            s->rx.received_event != V34_EVENT_L2_SEEN
+            &&
+            hdx_info0_trouble(s))
+        {
+            /* We reversed our tone, but the source is sending INFO0 again: it did not get
+               ours */
+            return get_hdx_info0_repeat_baud(s);
+        }
+        /*endif*/
+        ++s->tx.tone_duration;
+        if (s->rx.received_event != V34_EVENT_REVERSAL_1
+            &&
+            s->rx.received_event != V34_EVENT_L2_SEEN)
+        {
+            /* V.34/12.2.1.4.2 and 12.2.2.4.2: the source's phase reversal has not been
+               seen. After 2s from our reversal, send our tone and phase reversal again. */
+            if (s->tx.tone_duration >= 1200 - 6)
+            {
+                s->tx.hdx_restarts++;
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - source's tone reversal not seen, tone and reversal again (%d)\n", s->tx.hdx_restarts);
+                s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
+                s->tx.tone_duration = 0;
+                s->tx.stage = V34_TX_STAGE_HDX_FIRST_TONE;
+                break;
+            }
+            /*endif*/
+            return zero;
+        }
+        /*endif*/
         if (s->rx.received_event == V34_EVENT_L2_SEEN
             ||
-            ++s->tx.tone_duration >= 400)
+            s->tx.tone_duration >= 400)
         {
-            /* L2 recognised */
-            s->tx.lastbit.re = -s->tx.lastbit.re;
-            s->tx.tone_duration = 1;
-            s->tx.stage = V34_TX_STAGE_HDX_SECOND_A;
+            s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
+            s->tx.tone_duration = 0;
+            s->tx.stage = V34_TX_STAGE_HDX_SECOND_TONE;
+            break;
         }
         /*endif*/
         return zero;
-    case V34_TX_STAGE_HDX_SECOND_A:
-        /* Send pure tone (V.34/12.2.1.2.5) */
-        if (++s->tx.tone_duration >= 100)
-        //if (s->rx.received_event == V34_EVENT_REVERSAL_2)
+    case V34_TX_STAGE_HDX_SECOND_TONE:
+        /* The source still sends INFO0 without acknowledging ours (V.34/12.2.1.3.1,
+           12.2.2.3.1), so it never got our INFO0, and what we took for its reversal and
+           L1/L2 was the start of its repeated INFO0. It will not send its tone, so INFOh
+           would go nowhere: send our INFO0 again (12.2.1.4.1, 12.2.2.4.1). */
+        if (s->rx.hdx_info0_repeat_req)
         {
-            /* Second reversal seen - continue sending pure tone for 25ms */
-            s->tx.lastbit.re = -s->tx.lastbit.re;
-            s->tx.tone_duration = 1;
-            s->tx.stage = V34_TX_STAGE_HDX_SECOND_A_WAIT;
+            hdx_info0_repeat_init(s, "the source is still sending INFO0, so it did not get ours");
+            return get_hdx_info0_repeat_baud(s);
+        }
+        /*endif*/
+        /* V.34/12.2.1.2.6 and 12.2.2.1.6: when the source's tone is detected, continue for
+           25ms, then send INFOh */
+        if (s->rx.received_event == V34_EVENT_TONE_SEEN
+            ||
+            ++s->tx.tone_duration >= 1200)
+        {
+            if (s->rx.received_event != V34_EVENT_TONE_SEEN)
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - source's tone not detected\n");
+            /*endif*/
+            s->tx.tone_duration = 0;
+            s->tx.stage = V34_TX_STAGE_HDX_SECOND_TONE_WAIT;
         }
         /*endif*/
         break;
-    case V34_TX_STAGE_HDX_SECOND_A_WAIT:
-        /* Continue sending pure tone for 25ms (V.34/12.2.1.2.6) */
-        if (++s->tx.tone_duration == 15)
+    case V34_TX_STAGE_HDX_SECOND_TONE_WAIT:
+        if (++s->tx.tone_duration >= 15)
         {
-            /* 25ms has passed - send INFOh */
             s->tx.tone_duration = 0;
             infoh_baud_init(s);
+        }
+        /*endif*/
+        break;
+    case V34_TX_STAGE_HDX_POST_L2_TONE:
+        /* The recipient missed our INFO0 altogether, sent its tone for a while, then
+           started sending its INFO0 again (V.34/12.2.1.4.1, 12.2.2.4.1). What we took for
+           its tone reversal was the start of that INFO0, so it will not send INFOh: send
+           our INFO0 again. Bit 28 of its INFO0 stays set once it has ours, so this cannot
+           be an old request. */
+        if (s->rx.hdx_info0_repeat_req)
+        {
+            hdx_info0_repeat_init(s, "the recipient is sending INFO0 again, so it did not get ours");
+            return get_hdx_info0_repeat_baud(s);
+        }
+        /*endif*/
+        /* V.34/12.2.1.1.4 and 12.2.2.2.4: send tone until INFOh is received, then start
+           phase 3 */
+        if (s->rx.received_event == V34_EVENT_INFOH_OK)
+        {
+            s->tx.tone_duration = 0;
+            s_not_s_baud_init(s);
+            return zero;
+        }
+        /*endif*/
+        if (s->rx.hdx_restarts_seen > s->tx.hdx_restarts  &&  s->tx.hdx_restarts < 10)
+        {
+            /* V.34/12.2.1.3.3 and 12.2.2.3.2 (the recipient's side is 12.2.1.4.2 and
+               12.2.2.4.2): the recipient did not see our phase reversal and L1/L2, so it
+               has sent its tone and phase reversal again instead of INFOh. Answer that
+               reversal as the first time, then send L1/L2 again. */
+            s->tx.hdx_restarts = s->rx.hdx_restarts_seen;
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - recipient restarted probing (%d), reversing again\n", s->tx.hdx_restarts);
+            s->tx.tone_duration = 0;
+            s->tx.stage = V34_TX_STAGE_HDX_REVERSAL_DELAY;
+            break;
+        }
+        /*endif*/
+        if (++s->tx.tone_duration >= 1200
+            &&
+            s->rx.received_event == V34_EVENT_TONE_SEEN
+            &&
+            (s->rx.bit_count == 0  ||  !s->rx.signal_present))
+        {
+            /* V.34/12.2.1.3.4 and 12.2.2.4.4: INFOh has not come within 2s of our tone. Keep
+               sending the tone, and look for the recipient's tone again. INFOh follows it
+               (the recipient sends it again after 12.3.3, or after 12.2.1.4.3 and 12.2.2.3.3).
+               Wait for a gap between info frames, so as not to cut one that is arriving. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - INFOh not received after 2s, looking for the recipient's tone again\n");
+            s->rx.received_event = V34_EVENT_REVERSAL_1;
+            s->rx.stage = V34_RX_STAGE_INFOH;
+            s->rx.persistence1 = 0;
+            s->rx.persistence2 = 0;
+            s->tx.tone_duration = 0;
         }
         /*endif*/
         break;
@@ -1831,61 +2262,14 @@ static complex_sig_t get_initial_hdx_a_not_a_baud(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
-static complex_sig_t get_initial_hdx_b_not_b_baud(v34_state_t *s)
+static void hdx_post_l2_tone_init(v34_state_t *s)
 {
-    /* Calling side */
-    switch (s->tx.stage)
-    {
-    case V34_TX_STAGE_HDX_FIRST_B:
-        /* Send pure tone (V.34/12.2.1.1.1) */
-        if (s->rx.received_event == V34_EVENT_INFO0_OK)
-        {
-            s->tx.stage = V34_TX_STAGE_HDX_FIRST_B_INFO_SEEN;
-        }
-        else if (s->rx.received_event == V34_EVENT_INFO0_BAD
-                 ||
-                 s->rx.received_event == V34_EVENT_TONE_SEEN)
-        {
-            /* Go back to sending INFO0c until we get a clean INFO0a */
-            info0_baud_init(s);
-        }
-        /*endif*/
-        break;
-    case V34_TX_STAGE_HDX_FIRST_B_INFO_SEEN:
-        /* Continue sending pure tone (V.34/12.2.1.1.1) */
-        if (s->rx.received_event == V34_EVENT_REVERSAL_1)
-        {
-            /* First reversal seen - continue sending pure tone for 40+-1ms */
-            s->tx.tone_duration = 1;
-            s->tx.stage = V34_TX_STAGE_HDX_FIRST_NOT_B_WAIT;
-        }
-        /*endif*/
-        break;
-    case V34_TX_STAGE_HDX_FIRST_NOT_B_WAIT:
-        /* Continue sending pure tone for 40+-10ms (V.34/12.2.1.1.3) */
-        if (++s->tx.tone_duration == 24)
-        {
-            /* 40ms has passed - send a phase reversal back */
-            s->tx.lastbit.re = -s->tx.lastbit.re;
-            s->tx.tone_duration = 1;
-            s->tx.stage = V34_TX_STAGE_HDX_FIRST_NOT_B;
-        }
-        /*endif*/
-        break;
-    case V34_TX_STAGE_HDX_FIRST_NOT_B:
-        /* Send phase reversed pure tone for 10ms (V.34/12.2.1.1.3) */
-        if (++s->tx.tone_duration == 6)
-        {
-            /* 10ms has passed */
-            /* Move on to sending L1/L2 */
-            s->tx.tone_duration = 0;
-            l1_l2_signal_init(s);
-        }
-        /*endif*/
-        break;
-    }
-    /*endswitch*/
-    return s->tx.lastbit;
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - hdx_post_l2_tone_init()\n");
+    s->tx.tone_duration = 0;
+    s->tx.current_modulator = V34_MODULATION_CC;
+    s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
+    s->tx.stage = V34_TX_STAGE_HDX_POST_L2_TONE;
+    s->tx.current_getbaud = get_hdx_tone_baud;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -1911,17 +2295,8 @@ static void initial_ab_not_ab_baud_init(v34_state_t *s)
     }
     else
     {
-        if (s->tx.calling_party)
-        {
-            s->tx.current_getbaud = get_initial_hdx_b_not_b_baud;
-            s->tx.stage = V34_TX_STAGE_HDX_FIRST_B;
-        }
-        else
-        {
-            s->tx.current_getbaud = get_initial_hdx_a_not_a_baud;
-            s->tx.stage = V34_TX_STAGE_HDX_INITIAL_A;
-        }
-        /*endif*/
+        s->tx.current_getbaud = get_hdx_tone_baud;
+        s->tx.stage = V34_TX_STAGE_HDX_FIRST_TONE;
     }
     /*endif*/
     s->tx.persistence2 = 0;
@@ -1954,8 +2329,18 @@ static int tx_l1_l2(v34_state_t *s, int16_t amp[], int max_len)
                 s->tx.line_probe_scaling *= 0.5f;
                 s->tx.state = V34_TX_STAGE_L2;
             }
-            else if (s->tx.line_probe_cycles == (8 + 20))
+            else if ((s->tx.duplex  &&  s->tx.line_probe_cycles == (8 + 20))
+                     ||
+                     (!s->tx.duplex
+                      &&
+                      (s->rx.received_event == V34_EVENT_TONE_SEEN
+                       ||
+                       s->rx.hdx_restarts_seen > s->tx.hdx_restarts
+                       ||
+                       s->tx.line_probe_cycles >= (8 + 100))))
             {
+                /* In half-duplex mode L2 continues until the recipient's tone is detected
+                   (V.34/12.2.1.1.4 and 12.2.2.2.4), with a 2s limit */
                 /* End of line probe sequence */
                 if (s->tx.duplex)
                 {
@@ -1967,11 +2352,8 @@ static int tx_l1_l2(v34_state_t *s, int16_t amp[], int max_len)
                 }
                 else
                 {
-                    if (s->tx.calling_party)
-                        second_b_baud_init(s);
-                    else
-                        second_a_baud_init(s);
-                    /*endif*/
+                    /* Only the source modem sends L1/L2 in half-duplex mode */
+                    hdx_post_l2_tone_init(s);
                 }
                 /*endif*/
                 break;
@@ -2035,21 +2417,21 @@ static complex_sig_t get_second_a_baud(v34_state_t *s)
         /*endif*/
         return zero;
     case V34_TX_STAGE_PRE_INFO1_A:
-        //if (s->rx.received_event == V34_EVENT_INFO1_OK)
-        if (++s->tx.tone_duration == 180)
+        /* V.34/11.2.1.2.9: after receiving INFO1c, send INFO1a. The primary channel
+           receiver starts when INFO1a is sent, so INFO1c must have arrived by then. */
+        ++s->tx.tone_duration;
+        if (s->rx.received_event == V34_EVENT_INFO1_OK)
         {
-            /* INFO1c received - send INFO1a */
             s->tx.tone_duration = 0;
             info1_baud_init(s);
         }
-        else if (s->rx.received_event == V34_EVENT_INFO1_BAD
-                 ||
-                 s->rx.received_event == V34_EVENT_TONE_SEEN)
-        {
-        }
         else if (s->tx.tone_duration == 1200)
         {
-            /* Timeout, as we have not received INFO1c after 2s */
+            /* Timeout, as we have not received INFO1c after 2s. TODO: V.34/11.2.2.2.4 says
+               retrain, or send INFOMARKSa. For now, carry on regardless. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - INFO1c not received\n");
+            s->tx.tone_duration = 0;
+            info1_baud_init(s);
         }
         /*endif*/
         break;
@@ -2070,51 +2452,32 @@ static void second_a_baud_init(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
-static complex_sig_t get_second_b_baud(v34_state_t *s)
+static complex_sig_t get_hold_baud(v34_state_t *s)
 {
-    switch (s->tx.stage)
-    {
-    case V34_TX_STAGE_HDX_POST_L2_B:
-        /* Send pure tone until we receive INFOh (V.34/12.2.1.1.4) */
-        if (s->rx.received_event == V34_EVENT_INFOH_OK)
-        {
-            s->tx.tone_duration = 0;
-            s->tx.stage = V34_TX_STAGE_HDX_POST_L2_SILENCE;
-        }
-        else if (s->rx.received_event == V34_EVENT_INFO0_BAD
-                 ||
-                 s->rx.received_event == V34_EVENT_TONE_SEEN)
-        {
-        }
-        else if (++s->tx.tone_duration == 1200)
-        {
-            /* Timeout, as we have not received INFOh after 2s */
-        }
-        /*endif*/
-        break;
-    case V34_TX_STAGE_HDX_POST_L2_SILENCE:
-        /* Send silence for 75ms (V.34/12.3.1.1) */
-        if (++s->tx.tone_duration == 45)
-        {
-            s->tx.tone_duration = 0;
-        }
-        /*endif*/
-        return zero;
-    }
-    /*endswitch*/
+    /* Repeat the current tone, so the symbols already in the pulse shaping filter go out
+       whole before L1/L2 takes over the output. Without this the last few symbols of the
+       tone (the 10ms after a phase reversal) were cut to about 2ms. */
+    if (--s->tx.hold_count <= 0)
+        s->tx.current_modulator = V34_MODULATION_L1_L2;
+    /*endif*/
     return s->tx.lastbit;
 }
 /*- End of function --------------------------------------------------------*/
 
-static void second_b_baud_init(v34_state_t *s)
+static complex_sig_t get_drain_baud(v34_state_t *s)
 {
-    /* This is for half-duplex */
-    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - second_b_baud_init()\n");
-    s->tx.tone_duration = 0;
-    s->tx.current_modulator = V34_MODULATION_CC;
-    s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
-    s->tx.stage = V34_TX_STAGE_HDX_POST_L2_B;
-    s->tx.current_getbaud = get_second_b_baud;
+    /* Zeros, to empty the pulse shaping filter before silence */
+    if (--s->tx.drain_count <= 0)
+        s->tx.current_modulator = V34_MODULATION_SILENCE;
+    /*endif*/
+    return zero;
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_zero_baud(v34_state_t *s)
+{
+    /* Used to finish off a block after we have switched to silence */
+    return zero;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2125,11 +2488,17 @@ static complex_sig_t get_infoh_baud(v34_state_t *s)
     bit = get_data_bit(&s->tx);
     if (s->tx.txptr >= s->tx.txbits)
     {
-        if (s->tx.calling_party)
-            tx_silence_init(s, 30000);
-        else
-            s_not_s_baud_init(s);
-        /*endif*/
+        /* V.34/12.3.2.1: after sending INFOh, the recipient goes silent and conditions its
+           receiver for S and S-bar, at the symbol rate and carrier INFOh selected */
+        v34_rx_primary_channel_start(&s->rx, s->tx.infoh.baud_rate, s->tx.infoh.use_high_carrier);
+        /* V.34/12.3.3: S must come within 2s */
+        s->rx.hdx_s_wait = 0;
+        s->rx.pri_request_trn16 = s->tx.infoh.trn16;
+        s->rx.pri_hdx_trn_symbols = s->tx.infoh.length_of_trn*35*baud_rate_parameters[s->tx.infoh.baud_rate].baud_rate/1000;
+        /* TODO: the control channel (V.34/12.4) follows phase 3 */
+        s->tx.current_getbaud = get_zero_baud;
+        tx_silence_init(s, 30000);
+        return zero;
     }
     /*endif*/
     if (bit)
@@ -2172,17 +2541,11 @@ static complex_sig_t get_info1_baud(v34_state_t *s)
     bit = get_data_bit(&s->tx);
     if (s->tx.txptr >= s->tx.txbits)
     {
-        if (s->tx.calling_party)
-        {
-printf("info 1 Tx silence\n");
-            tx_silence_init(s, 30000);
-        }
-        else
-        {
-printf("info 1 Tx S !S\n");
-            s_not_s_baud_init(s);
-        }
-        /*endif*/
+        /* V.34/11.2.1.1.8: after INFO1c the call modem is silent until phase 3.
+           V.34/11.3.1.2.1: after INFO1a the answer modem starts phase 3. Either
+           way the primary channel modulator takes over from here, and starts
+           with silence. */
+        s_not_s_baud_init(s);
     }
     /*endif*/
     if (bit)
@@ -2205,22 +2568,16 @@ static void info1_baud_init(v34_state_t *s)
     {
         prepare_info1a(s);
         s->tx.txbits = info1a_sequence_tx(&s->tx, &s->tx.info1a);
+        /* Our receiver now waits for the call modem's phase 3 signals, at the symbol
+           rate and carrier we have just chosen for the call to answer direction. */
+        if (s->tx.duplex)
+            v34_rx_primary_channel_start(&s->rx, s->tx.info1a.baud_rate_c_to_a, s->tx.info1a.use_high_carrier);
+        /*endif*/
     }
     /*endif*/
     /* Round up to a whole number of bytes */
     s->tx.txbits = (s->tx.txbits + 7) & ~7;
     s->tx.txptr = 0;
-#if 0
-#if defined(SPANDSP_USE_FIXED_POINT)
-    cvec_zeroi16(s->tx.rrc_filter, sizeof(s->tx.rrc_filter)/sizeof(s->tx.rrc_filter[0]));
-#else
-    cvec_zerof(s->tx.rrc_filter, sizeof(s->tx.rrc_filter)/sizeof(s->tx.rrc_filter[0]));
-#endif
-    s->tx.lastbit = complex_sig_set(TRAINING_SCALE(0.0f), TRAINING_SCALE(0.0f));
-    s->tx.rrc_filter_step = 0;
-    s->tx.baud_phase = 0;
-#endif
-
     s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
     s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.stage = V34_TX_STAGE_INFO1;
@@ -2228,75 +2585,172 @@ static void info1_baud_init(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
+/* Point 0 of the quarter superconstellation rotated clockwise by q*90 degrees (V.34/10.1.3.3) */
+static __inline__ complex_sig_t quadrant_point(int q)
+{
+    return training_constellation_4[q & 3];
+}
+/*- End of function --------------------------------------------------------*/
+
+/* V.34/10.1.3.8: the 16 point TRN takes point p (2Q2 + Q1) of the quarter
+   superconstellation of Figure 5, rotated clockwise by q (2I2 + I1) times 90 degrees.
+   The points are scaled to the same average power as the 4 point TRN. */
+static complex_sig_t trn16_point(int q, int p)
+{
+    static const float quarter[4][2] =
+    {
+        { 0.31622777f,  0.31622777f},
+        {-0.94868330f,  0.31622777f},
+        { 0.31622777f, -0.94868330f},
+        {-0.94868330f, -0.94868330f}
+    };
+    float re;
+    float im;
+    float t;
+    int i;
+
+    re = quarter[p & 3][0];
+    im = quarter[p & 3][1];
+    for (i = 0;  i < (q & 3);  i++)
+    {
+        /* Rotate clockwise by 90 degrees */
+        t = re;
+        re = im;
+        im = -t;
+    }
+    /*endfor*/
+    return complex_sig_set(TRAINING_SCALE(re*TRAINING_AMP), TRAINING_SCALE(im*TRAINING_AMP));
+}
+/*- End of function --------------------------------------------------------*/
+
+/* V.34/10.1.3.7. S alternates point 0 and point 0 rotated counterclockwise by 90 degrees.
+   S-bar alternates point 0 rotated by 180 degrees and by 270 degrees. */
+static __inline__ complex_sig_t s_point(int n, int bar)
+{
+    /* Counterclockwise rotation by 90 degrees is clockwise rotation by 270 degrees */
+    static const int q[4] = {0, 3, 2, 1};
+
+    return quadrant_point(q[(n & 1) + ((bar)  ?  2  :  0)]);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void tx_primary_parameters(v34_state_t *s, int baud_rate, int high_carrier)
+{
+    s->tx.baud_rate = baud_rate;
+    s->tx.high_carrier = high_carrier;
+    s->tx.v34_carrier_phase_rate = dds_phase_ratef(carrier_frequency(baud_rate, high_carrier));
+    v34_set_working_parameters(&s->tx.parms, s->tx.baud_rate, s->tx.bit_rate, true);
+}
+/*- End of function --------------------------------------------------------*/
+
 static complex_sig_t get_s_not_s_baud(v34_state_t *s)
 {
-#if defined(SPANDSP_USE_FIXED_POINT)
-    int16_t x;
-#else
-    float x;
-#endif
+    complex_sig_t x;
 
     switch (s->tx.stage)
     {
+    case V34_TX_STAGE_WAIT_J:
+        /* V.34/11.3.1.1.3: the call modem sends S after it has received J */
+        if ((s->rx.pri_events & V34_PRI_EVENT_J))
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - J seen, starting phase 3 transmission\n");
+            /* INFO1a has certainly arrived by now */
+            tx_primary_parameters(s, s->rx.info1a.baud_rate_c_to_a, s->rx.info1a.use_high_carrier);
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel %d baud, %.1fHz carrier\n", baud_rate_parameters[s->tx.baud_rate].baud_rate, carrier_frequency(s->tx.baud_rate, s->tx.high_carrier));
+            s->tx.stage = V34_TX_STAGE_PRE_S;
+            s->tx.seq_count = 0;
+            s->tx.tone_duration = 16;
+        }
+        /*endif*/
+        return zero;
+    case V34_TX_STAGE_PRE_S:
+        if (++s->tx.seq_count >= s->tx.tone_duration)
+        {
+            s->tx.stage = V34_TX_STAGE_FIRST_S;
+            s->tx.seq_count = 0;
+        }
+        /*endif*/
+        return zero;
     case V34_TX_STAGE_FIRST_S:
-        if (++s->tx.tone_duration < 180)
-            return zero;
-        /*endif*/
-        if (s->tx.tone_duration == (128 + 180))
+        x = s_point(s->tx.seq_count, false);
+        if (++s->tx.seq_count >= 128)
         {
-            s->tx.lastbit.re = -s->tx.lastbit.re;
             s->tx.stage = V34_TX_STAGE_FIRST_NOT_S;
-            s->tx.tone_duration = 0;
+            s->tx.seq_count = 0;
         }
         /*endif*/
-        break;
+        return x;
     case V34_TX_STAGE_FIRST_NOT_S:
-        if (++s->tx.tone_duration == 16)
+        x = s_point(s->tx.seq_count, true);
+        if (++s->tx.seq_count >= 16)
         {
-            s->tx.lastbit.re = -s->tx.lastbit.re;
-            if (s->tx.duplex  &&  s->tx.info1c.md)
-                s->tx.stage = V34_TX_STAGE_SECOND_S;
-            else
+            /* We never send MD, so INFO1 always says its length is zero */
+            if (s->tx.pri_phase == 3  ||  s->tx.hdx_resync)
                 pp_baud_init(s);
+            else
+                trn_baud_init(s);
             /*endif*/
-            s->tx.tone_duration = 0;
         }
         /*endif*/
-        break;
-    case V34_TX_STAGE_MD:
-        /* This is where MD would go */
-        break;
-    case V34_TX_STAGE_SECOND_S:
-        if (++s->tx.tone_duration == 128)
-        {
-            s->tx.lastbit.re = -s->tx.lastbit.re;
-            s->tx.stage = V34_TX_STAGE_SECOND_NOT_S;
-            s->tx.tone_duration = 0;
-        }
-        /*endif*/
-        break;
-    case V34_TX_STAGE_SECOND_NOT_S:
-        if (++s->tx.tone_duration == 16)
-            pp_baud_init(s);
-        /*endif*/
-        break;
+        return x;
     }
     /*endswitch*/
-    x = s->tx.lastbit.re;
-    s->tx.lastbit.re = s->tx.lastbit.im;
-    s->tx.lastbit.im = x;
-    return s->tx.lastbit;
+    return zero;
 }
 /*- End of function --------------------------------------------------------*/
 
 static void s_not_s_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - s_not_s_baud_init()\n");
-    s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
-    s->tx.tone_duration = 0;
     s->tx.current_modulator = V34_MODULATION_V34;
-    s->tx.stage = V34_TX_STAGE_FIRST_S;
     s->tx.current_getbaud = get_s_not_s_baud;
+    s->tx.seq_count = 0;
+    if (s->tx.pri_phase == 0)
+    {
+        /* The start of phase 3 */
+        s->tx.pri_phase = 3;
+        if (!s->tx.duplex)
+        {
+            /* V.34/12.3.1.1: the source modem sends 70+-5ms of silence, then S, S-bar, PP
+               and TRN, using the parameters in the INFOh it received */
+            tx_primary_parameters(s, s->rx.infoh.baud_rate, s->rx.infoh.use_high_carrier);
+            /* V.34/12.2 Table 22: INFOh bits 12:14 give the minimum power reduction the
+               recipient wants from our transmitter, from its line probing. Some
+               network paths fail S or TRN at full power. */
+            if (s->rx.infoh.power_reduction > 0)
+            {
+                s->tx.gain = s->tx.nominal_gain*db_to_amplitude_ratio(-(float) s->rx.infoh.power_reduction);
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - transmit power reduced by %ddB, as INFOh asks\n", s->rx.infoh.power_reduction);
+            }
+            /*endif*/
+            s->tx.stage = V34_TX_STAGE_PRE_S;
+            s->tx.tone_duration = 70*baud_rate_parameters[s->tx.baud_rate].baud_rate/1000;
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel %d baud, %.1fHz carrier\n", baud_rate_parameters[s->tx.baud_rate].baud_rate, carrier_frequency(s->tx.baud_rate, s->tx.high_carrier));
+            if (s->rx.infoh.trn16)
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - 16 point TRN requested\n");
+            /*endif*/
+        }
+        else if (s->tx.calling_party)
+        {
+            /* The primary channel parameters are set when J arrives, as INFO1a may still be on its way */
+            s->tx.stage = V34_TX_STAGE_WAIT_J;
+        }
+        else
+        {
+            tx_primary_parameters(s, s->tx.info1a.baud_rate_a_to_c, s->rx.info1c.rate_data[s->tx.info1a.baud_rate_a_to_c].use_high_carrier);
+            /* V.34/11.3.1.2.1: 70+-5ms of silence after INFO1a */
+            s->tx.stage = V34_TX_STAGE_PRE_S;
+            s->tx.tone_duration = 70*baud_rate_parameters[s->tx.baud_rate].baud_rate/1000;
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel %d baud, %.1fHz carrier\n", baud_rate_parameters[s->tx.baud_rate].baud_rate, carrier_frequency(s->tx.baud_rate, s->tx.high_carrier));
+        }
+        /*endif*/
+    }
+    else
+    {
+        /* The answer modem's S at the start of phase 4 */
+        s->tx.stage = V34_TX_STAGE_FIRST_S;
+    }
+    /*endif*/
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2304,16 +2758,30 @@ static complex_sig_t get_pp_baud(v34_state_t *s)
 {
     complex_sig_t x;
     int i;
+    int k;
+    int l;
+    float ph;
 
-    /* The 48 symbol PP signal, which is repeated 6 times, to make a 288 symbol sequence */
-    /* See V.34/10.1.3.6 */
-    i = s->tx.tone_duration%48;
-    if (++s->tx.tone_duration == PP_SYMBOLS*PP_REPEATS)
-        trn_baud_init(s);
+    /* V.34/10.1.3.6. Six periods of a 48 symbol sequence. */
+    i = s->tx.seq_count%48;
+    k = i >> 2;
+    l = i & 3;
+    if (k%3 == 1)
+        ph = (float) M_PI*(k*l + 4)/6.0f;
+    else
+        ph = (float) M_PI*(k*l)/6.0f;
     /*endif*/
-    x = pp_symbols[i];
-    x.re *= TRAINING_SCALE(TRAINING_AMP);
-    x.im *= TRAINING_SCALE(TRAINING_AMP);
+    x = complex_sig_set(TRAINING_SCALE(TRAINING_AMP*cosf(ph)), TRAINING_SCALE(TRAINING_AMP*sinf(ph)));
+    if (++s->tx.seq_count >= PP_SYMBOLS*PP_REPEATS)
+    {
+        /* V.34/12.5.1: in a primary channel resynchronisation B1 follows PP */
+        if (s->tx.hdx_resync)
+            b1_baud_init(s);
+        else
+            trn_baud_init(s);
+        /*endif*/
+    }
+    /*endif*/
     return x;
 }
 /*- End of function --------------------------------------------------------*/
@@ -2321,71 +2789,85 @@ static complex_sig_t get_pp_baud(v34_state_t *s)
 static void pp_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - pp_baud_init()\n");
-    s->tx.tone_duration = 0;
+    s->tx.seq_count = 0;
     s->tx.current_getbaud = get_pp_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+static int diff_2bits(v34_state_t *s, int bit1, int bit2)
+{
+    int q;
+
+    /* V.34/10.1.3.3. Scramble two bits, and differentially encode them. */
+    q = scramble(&s->tx, bit1);
+    q |= (scramble(&s->tx, bit2) << 1);
+    s->tx.diff = (s->tx.diff + q) & 3;
+    return s->tx.diff;
 }
 /*- End of function --------------------------------------------------------*/
 
 static complex_sig_t get_trn_baud(v34_state_t *s)
 {
+    /* Table 18 and 19/V.34, as transmitted, least significant bit first */
     static const uint16_t j_pattern[2] =
     {
         0x8990, /* 4 point constellation */
         0x89B0  /* 16 point constellation */
     };
-    int bit;
+    static const uint16_t j_dashed_pattern = 0x899F;
+    int q;
+    int b1;
+    int b2;
 
-    /* See V.34/10.1.3.8 */
-    bit = 0;
     switch (s->tx.stage)
     {
     case V34_TX_STAGE_TRN:
-        /* Send the TRN signal */
-        bit = scramble(&s->tx, 1);
-        bit = (scramble(&s->tx, 1) << 1) | bit;
-        /* In half-duplex modem the length of the training comes from the INFOh message, in 35ms increments */
-        if ((!s->tx.duplex  &&  ++s->tx.tone_duration >= s->rx.infoh.length_of_trn*35*s->rx.infoh.baud_rate/1000)
-            ||
-            (s->tx.duplex  &&  ++s->tx.tone_duration >= 512))
+        /* V.34/10.1.3.8. Scrambled ones, 4 point, not differentially encoded. */
+        q = scramble(&s->tx, 1);
+        q |= (scramble(&s->tx, 1) << 1);
+        if (!s->tx.duplex  &&  s->rx.infoh.trn16)
         {
-            s->tx.stage = V34_TX_STAGE_J;
-            s->tx.persistence2 = j_pattern[0];
-            s->tx.tone_duration = 0;
+            /* V.34/10.2.3.4: the recipient asked for the 16 point TRN in INFOh bit 30.
+               Q1 and Q2 follow I1 and I2, and pick the point in the quadrant. */
+            b1 = scramble(&s->tx, 1);
+            b1 |= (scramble(&s->tx, 1) << 1);
+            s->tx.diff = q;
+            if (++s->tx.seq_count >= s->rx.infoh.length_of_trn*35*baud_rate_parameters[s->rx.infoh.baud_rate].baud_rate/1000)
+            {
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - TRN sent (%d symbols, 16 point)\n", s->tx.seq_count);
+                s->tx.current_getbaud = get_zero_baud;
+                v34_rx_cc_start(&s->rx);
+                s->tx.silence_next = (void (*)(void *)) pph_baud_init;
+                tx_silence_init(s, 70);
+            }
+            /*endif*/
+            return trn16_point(q, b1);
         }
         /*endif*/
-        break;
-    case V34_TX_STAGE_J:
-        /* Send the terminal J signal */
-        bit = scramble(&s->tx, (s->tx.persistence2 & 1));
-        s->tx.persistence2 >>= 1;
-        bit = (scramble(&s->tx, (s->tx.persistence2 & 1)) << 1) | bit;
-        s->tx.persistence2 >>= 1;
-        if (++s->tx.tone_duration >= 16)
+        /* The differential encoder for J and MP starts from the final TRN symbol */
+        s->tx.diff = q;
+        if (!s->tx.duplex)
         {
-            if (s->tx.duplex)
+            /* In half-duplex mode the length of the training comes from the INFOh message, in 35ms increments */
+            if (++s->tx.seq_count >= s->rx.infoh.length_of_trn*35*baud_rate_parameters[s->rx.infoh.baud_rate].baud_rate/1000)
             {
-                if (s->rx.received_event == V34_EVENT_S)
-                {
-                    if (s->tx.calling_party)
-                    {
-                        /* Change to J' */
-                        s->tx.stage = V34_TX_STAGE_J_DASHED;
-                        s->tx.persistence2 = j_pattern[0];
-                        s->tx.tone_duration = 0;
-                    }
-                    else
-                    {
-                        /* Send silence */
-                    }
-                    /*endif*/
-                }
-                else
-                {
-                    /* Continue with repeats of J */
-                    s->tx.persistence2 = j_pattern[0];
-                    s->tx.tone_duration = 0;
-                }
-                /*endif*/
+                /* V.34/12.3.1.3 and 12.4.1.1: the control channel follows, after 70ms of silence */
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - TRN sent (%d symbols)\n", s->tx.seq_count);
+                s->tx.current_getbaud = get_zero_baud;
+                v34_rx_cc_start(&s->rx);
+                s->tx.silence_next = (void (*)(void *)) pph_baud_init;
+                tx_silence_init(s, 70);
+            }
+            /*endif*/
+        }
+        else if (++s->tx.seq_count >= 512)
+        {
+            if (s->tx.pri_phase == 3)
+            {
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - J\n");
+                s->tx.stage = V34_TX_STAGE_J;
+                s->tx.persistence2 = j_pattern[0];
+                s->tx.seq_count = 0;
             }
             else
             {
@@ -2394,67 +2876,470 @@ static complex_sig_t get_trn_baud(v34_state_t *s)
             /*endif*/
         }
         /*endif*/
-        break;
-    case V34_TX_STAGE_J_DASHED:
-        /* Send J' */
-        bit = scramble(&s->tx, (s->tx.persistence2 & 1));
-        s->tx.persistence2 >>= 1;
-        bit = (scramble(&s->tx, (s->tx.persistence2 & 1)) << 1) | bit;
-        s->tx.persistence2 >>= 1;
-        if (++s->tx.tone_duration >= 16)
+        return quadrant_point(q);
+    case V34_TX_STAGE_J:
+        b1 = s->tx.persistence2 & 1;
+        b2 = (s->tx.persistence2 >> 1) & 1;
+        s->tx.persistence2 >>= 2;
+        q = diff_2bits(s, b1, b2);
+        if (++s->tx.seq_count >= 8)
         {
+            /* A whole J has been sent */
+            s->tx.seq_count = 0;
+            s->tx.persistence2 = j_pattern[0];
+            if (s->tx.calling_party)
+            {
+                /* V.34/11.4.1.1.1: after S and S-bar from the answer modem, send one J' then TRN */
+                if (s->rx.pri_phase == 4  &&  (s->rx.pri_events & V34_PRI_EVENT_S_BAR))
+                {
+                    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - J'\n");
+                    s->tx.stage = V34_TX_STAGE_J_DASHED;
+                    s->tx.persistence2 = j_dashed_pattern;
+                }
+                /*endif*/
+            }
+            else
+            {
+                /* V.34/11.3.1.2.4: after the S to S-bar transition from the call modem, go silent */
+                if ((s->rx.pri_events & V34_PRI_EVENT_S_BAR))
+                {
+                    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - silence until J is received\n");
+                    s->tx.stage = V34_TX_STAGE_WAIT_PHASE4;
+                }
+                /*endif*/
+            }
+            /*endif*/
         }
         /*endif*/
-        break;
+        return quadrant_point(q);
+    case V34_TX_STAGE_J_DASHED:
+        b1 = s->tx.persistence2 & 1;
+        b2 = (s->tx.persistence2 >> 1) & 1;
+        s->tx.persistence2 >>= 2;
+        q = diff_2bits(s, b1, b2);
+        if (++s->tx.seq_count >= 8)
+        {
+            s->tx.pri_phase = 4;
+            trn_baud_init(s);
+        }
+        /*endif*/
+        return quadrant_point(q);
+    case V34_TX_STAGE_WAIT_PHASE4:
+        /* V.34/11.3.1.2.6: after receiving J, the answer modem starts phase 4 with S */
+        if ((s->rx.pri_events & V34_PRI_EVENT_J))
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - J seen, starting phase 4\n");
+            s->tx.pri_phase = 4;
+            s_not_s_baud_init(s);
+        }
+        /*endif*/
+        return zero;
     }
     /*endswitch*/
-    return training_constellation_4[bit];
+    return zero;
 }
 /*- End of function --------------------------------------------------------*/
 
 static void trn_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - trn_baud_init()\n");
-    s->tx.tone_duration = 0;
+    /* V.34/10.1.3.8: the scrambler is initialized to zero prior to transmission of TRN */
+    s->tx.scramble_reg = 0;
+    s->tx.seq_count = 0;
     s->tx.stage = V34_TX_STAGE_TRN;
     s->tx.current_getbaud = get_trn_baud;
 }
 /*- End of function --------------------------------------------------------*/
 
-static complex_sig_t get_mp_or_mph_baud(v34_state_t *s)
+static void prepare_mp(v34_state_t *s)
 {
-    int bit;
+    int n;
 
-    bit = scramble(&s->tx, get_data_bit(&s->tx));
-    bit = (scramble(&s->tx, get_data_bit(&s->tx)) << 1) | bit;
-    if (s->tx.txptr >= s->tx.txbits)
+    n = (s->tx.parms.max_bit_rate_code >> 1) + 1;
+    /* Do not offer more than the rate we were configured for */
+    if (n > (s->tx.bit_rate >> 1) + 1)
+        n = (s->tx.bit_rate >> 1) + 1;
+    /*endif*/
+    /* What we ask the far end transmitter to do. Precoding coefficients need an MP type 1. */
+    s->tx.mp.type = (s->tx.request_precoder[0].re  ||  s->tx.request_precoder[0].im
+                     ||
+                     s->tx.request_precoder[1].re  ||  s->tx.request_precoder[1].im
+                     ||
+                     s->tx.request_precoder[2].re  ||  s->tx.request_precoder[2].im)  ?  1  :  0;
+    memcpy(s->tx.mp.precoder_coeffs, s->tx.request_precoder, sizeof(s->tx.mp.precoder_coeffs));
+    s->tx.mp.bit_rate_c_to_a = n;
+    s->tx.mp.bit_rate_a_to_c = n;
+    s->tx.mp.aux_channel_supported = 0;
+    s->tx.mp.trellis_size = s->tx.request_trellis;
+    s->tx.mp.use_non_linear_encoder = s->tx.request_nl;
+    s->tx.mp.expanded_shaping = s->tx.request_expanded;
+    s->tx.mp.mp_acknowledged = 0;
+    s->tx.mp.signalling_rate_mask = (1 << n) - 1;
+    s->tx.mp.asymmetric_rates_allowed = 0;
+    s->tx.mp_dashed_sent = false;
+    /* The receiver needs this too, to choose the data rates */
+    s->rx.local_mp = s->tx.mp;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void prepare_mph(v34_state_t *s)
+{
+    int n;
+
+    /* V.34/10.2.4.4, Tables 23 and 24 */
+    /* tx.bit_rate is a rate code, 2(N - 1). Do not offer more than this symbol rate allows. */
+    n = (s->tx.bit_rate >> 1) + 1;
+    if (s->tx.parms.max_bit_rate_code > 0  &&  n > (s->tx.parms.max_bit_rate_code >> 1) + 1)
+        n = (s->tx.parms.max_bit_rate_code >> 1) + 1;
+    /*endif*/
+    /* Don't ask for more than this modem has measured the line can take */
+    if (s->rx.hdx_rate_limit > 0  &&  n > s->rx.hdx_rate_limit)
+        n = s->rx.hdx_rate_limit;
+    /*endif*/
+    if (n < 1)
+        n = 1;
+    else if (n > 14)
+        n = 14;
+    /*endif*/
+    s->tx.mph.type = (s->tx.request_precoder[0].re  ||  s->tx.request_precoder[0].im
+                      ||
+                      s->tx.request_precoder[1].re  ||  s->tx.request_precoder[1].im
+                      ||
+                      s->tx.request_precoder[2].re  ||  s->tx.request_precoder[2].im)  ?  1  :  0;
+    memcpy(s->tx.mph.precoder_coeffs, s->tx.request_precoder, sizeof(s->tx.mph.precoder_coeffs));
+    s->tx.mph.max_data_rate = n;
+    /* Only 1200 bit/s is supported for the control channel */
+    s->tx.mph.control_channel_2400 = 0;
+    /* Note 2 of Table 23: the source does not use these */
+    if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
     {
-        if (1)
-        {
-            if (s->tx.duplex)
-            {
-                /* See if we need to set the acknowledge bit, so MP becomes MP' */
-                if (1)
-                {
-                    s->tx.mp.mp_acknowledged = 1;
-                    /* We need to rebuild the message we send */
-                    s->tx.txbits = mp_sequence_tx(&s->tx, &s->tx.mp);
-                }
-                /*endif*/
-            }
-            /*endif*/
-            /* Restart the message */
-            s->tx.txptr = 0;
-        }
+        s->tx.mph.trellis_size = 0;
+        s->tx.mph.use_non_linear_encoder = false;
+        s->tx.mph.expanded_shaping = false;
+    }
+    else
+    {
+        s->tx.mph.trellis_size = s->tx.request_trellis;
+        s->tx.mph.use_non_linear_encoder = s->tx.request_nl;
+        s->tx.mph.expanded_shaping = s->tx.request_expanded;
+    }
+    /*endif*/
+    s->tx.mph.signalling_rate_mask = (1 << n) - 1;
+    s->tx.mph.asymmetric_rates_allowed = false;
+    s->rx.local_mph = s->tx.mph;
+}
+/*- End of function --------------------------------------------------------*/
+
+static int highest_enabled_rate(int n, int mask)
+{
+    while (n > 1  &&  !(mask & (1 << (n - 1))))
+        n--;
+    /*endwhile*/
+    return n;
+}
+/*- End of function --------------------------------------------------------*/
+
+int v34_hdx_rate_from_snr(int baud_rate, float snr_db)
+{
+    static const int max_n[6] = {9, 11, 11, 12, 13, 14};
+    /* V.34 Table 7: 2400bit/s is only valid at 2400 baud. The other symbol rates start at 4800bit/s. */
+    static const int min_n[6] = {1, 2, 2, 2, 2, 2};
+    int n;
+    float bits;
+
+    /* The highest rate code N (2400N bit/s) the measured SNR allows at this symbol rate.
+       A constellation carrying b bits a symbol needs about 10log10(2^b)dB plus a margin.
+       The 7dB margin comes from tests with added noise, where the rate this picks ran
+       without errors in the data. */
+    for (n = max_n[baud_rate];  n > min_n[baud_rate];  n--)
+    {
+        bits = 2400.0f*n/baud_rate_parameters[baud_rate].baud_rate;
+        if (3.0103f*bits + 7.0f <= snr_db)
+            break;
+        /*endif*/
+    }
+    /*endfor*/
+    return n;
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_mph_to_mp(const mph_t *mph, mp_t *mp)
+{
+    memset(mp, 0, sizeof(*mp));
+    mp->type = mph->type;
+    mp->bit_rate_a_to_c = mph->max_data_rate;
+    mp->bit_rate_c_to_a = mph->max_data_rate;
+    mp->trellis_size = mph->trellis_size;
+    mp->use_non_linear_encoder = mph->use_non_linear_encoder;
+    mp->expanded_shaping = mph->expanded_shaping;
+    mp->signalling_rate_mask = mph->signalling_rate_mask;
+    memcpy(mp->precoder_coeffs, mph->precoder_coeffs, sizeof(mp->precoder_coeffs));
+}
+/*- End of function --------------------------------------------------------*/
+
+/* V.34/12.4.1.3: the half-duplex primary channel rate, as N in N x 2400bps, is the highest
+   enabled rate no more than the rates in both modems' MPh sequences */
+int v34_choose_hdx_rate(const mph_t *local, const mph_t *remote)
+{
+    int n;
+
+    n = (local->max_data_rate < remote->max_data_rate)  ?  local->max_data_rate  :  remote->max_data_rate;
+    n = highest_enabled_rate(n, local->signalling_rate_mask & remote->signalling_rate_mask);
+    return (n < 1)  ?  1  :  n;
+}
+/*- End of function --------------------------------------------------------*/
+
+/* Choose the data signalling rates, as bit rate codes, for each direction from the MP we
+   sent and the MP we received (V.34/11.4.1.1.3 and 11.4.1.2.3). */
+void v34_choose_data_rates(const mp_t *local, const mp_t *remote, bool calling_party, int *tx_code, int *rx_code)
+{
+    int mask;
+    int c_to_a;
+    int a_to_c;
+
+    /* If we have not sent an MP (e.g. when only listening to a line), go by the far end's */
+    if (local->bit_rate_c_to_a == 0  ||  local->bit_rate_a_to_c == 0)
+        local = remote;
+    /*endif*/
+    mask = local->signalling_rate_mask & remote->signalling_rate_mask;
+    c_to_a = (local->bit_rate_c_to_a < remote->bit_rate_c_to_a)  ?  local->bit_rate_c_to_a  :  remote->bit_rate_c_to_a;
+    a_to_c = (local->bit_rate_a_to_c < remote->bit_rate_a_to_c)  ?  local->bit_rate_a_to_c  :  remote->bit_rate_a_to_c;
+    if (!local->asymmetric_rates_allowed  ||  !remote->asymmetric_rates_allowed)
+    {
+        if (c_to_a > a_to_c)
+            c_to_a = a_to_c;
         else
-        {
-            e_baud_init(s);
-        }
+            a_to_c = c_to_a;
         /*endif*/
     }
     /*endif*/
-    s->tx.diff = (s->tx.diff + bit) & 3;
-    return training_constellation_4[s->tx.diff];
+    c_to_a = highest_enabled_rate(c_to_a, mask);
+    a_to_c = highest_enabled_rate(a_to_c, mask);
+    if (c_to_a < 1)
+        c_to_a = 1;
+    /*endif*/
+    if (a_to_c < 1)
+        a_to_c = 1;
+    /*endif*/
+    *tx_code = ((calling_party)  ?  c_to_a  :  a_to_c)*2 - 2;
+    *rx_code = ((calling_party)  ?  a_to_c  :  c_to_a)*2 - 2;
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_data_baud(v34_state_t *s)
+{
+    complex_sig_t x;
+    float re;
+    float im;
+    float zeta;
+    float phi;
+
+    if (s->tx.data_sym_ptr >= 8)
+    {
+        if (s->tx.stage == V34_TX_STAGE_HDX_PRI_TURN_OFF  &&  s->tx.turn_off_symbols <= 0)
+        {
+            /* V.34/12.6.1.1: 70ms of silence, then Sh and Sh-bar. Meanwhile, look for the
+               recipient's reply on the control channel. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel off\n");
+            s->tx.hdx_resync = false;
+            v34_rx_cc_resync(&s->rx);
+            s->tx.silence_next = sh_baud_init_v;
+            tx_silence_init(s, 70);
+            return zero;
+        }
+        /*endif*/
+        if (s->tx.stage == V34_TX_STAGE_B1  &&  s->tx.b1_mapping_frames >= s->tx.parms.p)
+        {
+            /* B1 is one data frame. Now send the user's data. */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - B1 sent, data mode at %dbps\n", s->tx.parms.bit_rate);
+            s->tx.stage = V34_TX_STAGE_DATA;
+            s->tx.current_get_bit = s->tx.get_bit;
+        }
+        /*endif*/
+        v34_get_mapping_frame(&s->tx, s->tx.data_syms);
+        s->tx.b1_mapping_frames++;
+        s->tx.data_sym_ptr = 0;
+    }
+    /*endif*/
+    /* The mapper output is in Q9.7 grid units */
+    re = FP_Q9_7_TO_F(s->tx.data_syms[2*s->tx.data_sym_ptr]);
+    im = FP_Q9_7_TO_F(s->tx.data_syms[2*s->tx.data_sym_ptr + 1]);
+    if (s->tx.use_non_linear_encoder)
+    {
+        /* V.34/9.7, with theta = 0.3125. The average energy is that of the constellation. */
+        zeta = 0.3125f*(re*re + im*im)/s->tx.data_energy;
+        phi = 1.0f + zeta/6.0f + zeta*zeta/120.0f;
+        re *= phi;
+        im *= phi;
+    }
+    /*endif*/
+    re *= s->tx.data_gain;
+    im *= s->tx.data_gain;
+    s->tx.data_sym_ptr++;
+    s->tx.turn_off_symbols--;
+    x = complex_sig_set(TRAINING_SCALE(re), TRAINING_SCALE(im));
+    return x;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void b1_baud_init(v34_state_t *s)
+{
+    int tx_code;
+    int rx_code;
+    mp_t far_mph;
+    const mp_t *far;
+
+    if (s->tx.duplex)
+    {
+        v34_choose_data_rates(&s->tx.mp, &s->rx.mp, s->tx.calling_party, &tx_code, &rx_code);
+        far = &s->rx.mp;
+    }
+    else
+    {
+        /* V.34/12.4.1.3: the recipient's MPh says how we must send */
+        tx_code = 2*v34_choose_hdx_rate(&s->tx.mph, &s->rx.mph) - 2;
+        v34_mph_to_mp(&s->rx.mph, &far_mph);
+        far = &far_mph;
+    }
+    /*endif*/
+    /* The far end's MP says which constellation shaping our transmitter should use */
+    v34_set_working_parameters(&s->tx.parms, s->tx.baud_rate, tx_code, far->expanded_shaping);
+    if (s->tx.parms.b <= 0)
+    {
+        /* This should not happen, as the MPs only offer rates valid at this symbol rate */
+        span_log(&s->logging, SPAN_LOG_WARNING, "Tx - no valid data rate (code %d) at this symbol rate\n", tx_code);
+        s->tx.current_getbaud = get_zero_baud;
+        return;
+    }
+    /*endif*/
+    s->tx.data_gain = TRAINING_AMP/sqrtf(v34_data_constellation_power(&s->tx.parms));
+    span_log(&s->logging,
+             SPAN_LOG_FLOW,
+             "Tx - B1, %dbps, b %d, k %d, q %d, m %d, p %d, j %d, r %d, gain %f, trellis %d, non-linear %d, precoder %d\n",
+             s->tx.parms.bit_rate,
+             s->tx.parms.b,
+             s->tx.parms.k,
+             s->tx.parms.q,
+             s->tx.parms.m,
+             s->tx.parms.p,
+             s->tx.parms.j,
+             s->tx.parms.r,
+             s->tx.data_gain,
+             far->trellis_size,
+             far->use_non_linear_encoder,
+             far->type);
+    /* V.34/10.1.3.1: the scrambler, trellis encoder, differential encoder and precoder
+       start from zero for B1 */
+    s->tx.scramble_reg = 0;
+    s->tx.state = 0;
+    s->tx.y0 = 0;
+    s->tx.z = 0;
+    s->tx.c = complex_seti16(0, 0);
+    s->tx.p = complex_seti16(0, 0);
+    memset(s->tx.x, 0, sizeof(s->tx.x));
+    /* The far end's MP says how we must precode and encode (V.34/11.4.1.x MP bits 29:32
+       and the type 1 coefficients) */
+    if (far->type == 1)
+        memcpy(s->tx.precoder_coeffs, far->precoder_coeffs, sizeof(s->tx.precoder_coeffs));
+    else
+        memset(s->tx.precoder_coeffs, 0, sizeof(s->tx.precoder_coeffs));
+    /*endif*/
+    s->tx.use_non_linear_encoder = far->use_non_linear_encoder;
+    s->tx.data_energy = v34_data_constellation_power(&s->tx.parms);
+    switch (far->trellis_size)
+    {
+    case 1:
+        s->tx.conv_encode_table = v34_conv32_encode_table;
+        break;
+    case 2:
+        s->tx.conv_encode_table = v34_conv64_encode_table;
+        break;
+    default:
+        s->tx.conv_encode_table = v34_conv16_encode_table;
+        break;
+    }
+    /*endswitch*/
+    s->tx.s_bit_cnt = 0;
+    s->tx.aux_bit_cnt = 0;
+    s->tx.step_2d = 0;
+    /* B1 has the bit inversions of the last data frame of a superframe */
+    s->tx.data_frame = 0;
+    s->tx.super_frame = s->tx.parms.j - 1;
+    s->tx.v0_pattern = 2*(s->tx.parms.j - 1);
+    /* B1 is scrambled ones */
+    s->tx.current_get_bit = fake_get_bit;
+    s->tx.b1_mapping_frames = 0;
+    s->tx.data_sym_ptr = 8;
+    s->tx.stage = V34_TX_STAGE_B1;
+    s->tx.current_getbaud = get_data_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_mp_or_mph_baud(v34_state_t *s)
+{
+    int b1;
+    int b2;
+    int q;
+
+    switch (s->tx.stage)
+    {
+    case V34_TX_STAGE_E:
+        /* V.34/10.1.3.2: 20 ones, sent like J */
+        q = diff_2bits(s, 1, 1);
+        if (++s->tx.seq_count >= 10)
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - E sent\n");
+            /* V.34/11.4.1.1.4 and 11.4.1.2.4: B1 follows E */
+            b1_baud_init(s);
+        }
+        /*endif*/
+        return quadrant_point(q);
+    }
+    /*endswitch*/
+    b1 = get_data_bit(&s->tx);
+    b2 = get_data_bit(&s->tx);
+    q = diff_2bits(s, b1, b2);
+    if (s->tx.txptr >= s->tx.txbits)
+    {
+        /* A complete MP or MP' has been sent */
+        s->tx.mp_sent_count++;
+        if (!s->tx.duplex  &&  s->rx.mp_seen >= 1)
+        {
+            /* V.34/12.4.1.3 and 12.4.2.4: once an MPh has been received, finish the
+               current one and send E */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - MPh sent %d times, E follows\n", s->tx.mp_sent_count);
+            e_baud_init(s);
+            return quadrant_point(q);
+        }
+        /*endif*/
+        if (s->tx.duplex)
+        {
+            if (s->tx.mp.mp_acknowledged)
+                s->tx.mp_dashed_sent = true;
+            /*endif*/
+            if (s->tx.mp_dashed_sent  &&  (s->rx.pri_events & (V34_PRI_EVENT_MP_DASHED | V34_PRI_EVENT_E)))
+            {
+                /* V.34/11.4.1.1.3 and 11.4.1.2.3 */
+                span_log(&s->logging, SPAN_LOG_FLOW, "Tx - E\n");
+                s->tx.stage = V34_TX_STAGE_E;
+                s->tx.seq_count = 0;
+                return quadrant_point(q);
+            }
+            /*endif*/
+            if (!s->tx.mp.mp_acknowledged  &&  (s->rx.pri_events & V34_PRI_EVENT_MP))
+            {
+                /* The far end's MP has been received, so MP becomes MP' */
+                s->tx.mp.mp_acknowledged = 1;
+                s->tx.txbits = mp_sequence_tx(&s->tx, &s->tx.mp);
+            }
+            /*endif*/
+        }
+        /*endif*/
+        /* Restart the message */
+        s->tx.txptr = 0;
+    }
+    /*endif*/
+    return quadrant_point(q);
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2462,15 +3347,19 @@ static void mp_or_mph_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - mp_baud_init()\n");
     s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.mp_sent_count = 0;
     if (s->tx.duplex)
     {
+        prepare_mp(s);
         s->tx.txbits = mp_sequence_tx(&s->tx, &s->tx.mp);
         s->tx.stage = V34_TX_STAGE_MP;
     }
     else
     {
+        prepare_mph(s);
         s->tx.txbits = mph_sequence_tx(&s->tx, &s->tx.mph);
         s->tx.stage = V34_TX_STAGE_HDX_MPH;
+        s->tx.current_modulator = V34_MODULATION_CC;
     }
     /*endif*/
     s->tx.txptr = 0;
@@ -2480,31 +3369,369 @@ static void mp_or_mph_baud_init(v34_state_t *s)
 
 static complex_sig_t get_e_baud(v34_state_t *s)
 {
-    static const uint16_t e_pattern[2] =
-    {
-        0x8990, /* 4 point constellation */
-        0x89B0  /* 16 point constellation */
-    };
-    int bit;
+    int q;
 
-    bit = (e_pattern[0] >> s->tx.tone_duration) & 1;
-    if (++s->tx.tone_duration == 16)
+    /* V.34/10.1.3.2 and 10.2.4.3. 20 ones, scrambled and differentially encoded. */
+    q = diff_2bits(s, 1, 1);
+    if (++s->tx.seq_count >= 10)
     {
-        //if (s->tx.duplex)
-            /* CC comes next */
-        //else
-            /* B1 comes next */
-        ///*endif*/
+        /* V.34/12.4.1.4 and 12.4.2.5: control channel user data follows E */
+        cc_data_baud_init(s);
     }
     /*endif*/
-    return training_constellation_4[bit];
+    return quadrant_point(q);
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_cc_data_baud(v34_state_t *s)
+{
+    int b1;
+    int b2;
+
+    /* V.34/10.2.4: control channel data at 1200 bit/s, scrambled and differentially
+       encoded, 2 bits a symbol */
+    b1 = s->tx.get_bit(s->tx.get_bit_user_data);
+    if (b1 == SIG_STATUS_END_OF_DATA)
+        b1 = 1;
+    /*endif*/
+    b2 = s->tx.get_bit(s->tx.get_bit_user_data);
+    if (b2 == SIG_STATUS_END_OF_DATA)
+        b2 = 1;
+    /*endif*/
+    return quadrant_point(diff_2bits(s, b1 & 1, b2 & 1));
+}
+/*- End of function --------------------------------------------------------*/
+
+static void cc_data_baud_init(v34_state_t *s)
+{
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - control channel data\n");
+    s->tx.cc_data = true;
+    s->tx.stage = V34_TX_STAGE_HDX_CC_DATA;
+    s->tx.current_modulator = V34_MODULATION_CC;
+    s->tx.current_getbaud = get_cc_data_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_cc_pph_detected(v34_state_t *s)
+{
+    switch (s->tx.stage)
+    {
+    case V34_TX_STAGE_HDX_AC:
+        /* V.34/12.8.1: the far end has answered our AC with PPh */
+        pph_baud_init(s);
+        return;
+    case V34_TX_STAGE_HDX_SH:
+    case V34_TX_STAGE_HDX_FIRST_ALT:
+        /* V.34/12.6.1.3: the recipient wants new modulation parameters */
+        if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - the recipient asks for new parameters\n");
+            pph_baud_init(s);
+        }
+        /*endif*/
+        return;
+    }
+    /*endswitch*/
+    /* V.34/12.4.2.1: the recipient answers the source's PPh with its own PPh */
+    if (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  &&  s->tx.current_modulator == V34_MODULATION_SILENCE)
+    {
+        s->tx.silence_next = NULL;
+        s->tx.tone_duration = 0;
+        pph_baud_init(s);
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_cc_sh_detected(v34_state_t *s)
+{
+    /* V.34/12.6.2.2: the recipient answers the source's Sh and Sh-bar with its own */
+    if (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  &&  s->tx.current_modulator == V34_MODULATION_SILENCE)
+    {
+        s->tx.silence_next = NULL;
+        s->tx.tone_duration = 0;
+        if (s->rx.hdx_rate_limit > 0  &&  s->rx.hdx_rate_limit < s->rx.hdx_rate_in_use)
+        {
+            /* V.34/12.6.2.3: we want a different data rate, so restart the control channel
+               with PPh, and send a new MPh */
+            span_log(&s->logging,
+                     SPAN_LOG_FLOW,
+                     "Tx - asking for %dbps instead of %dbps\n",
+                     2400*s->rx.hdx_rate_limit,
+                     2400*s->rx.hdx_rate_in_use);
+            v34_rx_cc_listen_for_pph(&s->rx);
+            pph_baud_init(s);
+            return;
+        }
+        /*endif*/
+        sh_baud_init(s);
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_ac_baud(v34_state_t *s)
+{
+    /* V.34/10.2.4.1: AC alternates point 0 and point 0 turned by 180 degrees, with no
+       differential encoding and no scrambling */
+    if (s->rx.cc_pph_seen)
+    {
+        /* V.34/12.8.1: the far end has answered with PPh. Send PPh, then ALT. */
+        pph_baud_init(s);
+    }
+    else if (++s->tx.ac_symbols >= 6*600)
+    {
+        /* Nothing has answered for a while. The source may still be sending a long page
+           on the primary channel, and it cannot answer until that ends, so allow as long
+           as a page can take, which is about as long as T.30 waits too. */
+        s->tx.ac_symbols = 0;
+        if (++s->tx.ac_periods > V34_HDX_MAX_AC_PERIODS)
+        {
+            s->tx.retrains = V34_HDX_MAX_RETRAINS + 1;
+            v34_tx_give_up(s);
+        }
+        /*endif*/
+    }
+    /*endif*/
+    return training_constellation_4[(s->tx.ac_symbols & 1)  ?  2  :  0];
+}
+/*- End of function --------------------------------------------------------*/
+
+static void v34_tx_give_up(v34_state_t *s)
+{
+    span_log(&s->logging, SPAN_LOG_WARNING, "Tx - V.34 cannot hold the line after %d retrains. Giving up.\n", s->tx.retrains - 1);
+    s->tx.silence_next = NULL;
+    s->tx.cc_data = false;
+    tx_silence_init(s, 3600000);
+    v34_rx_cc_off(&s->rx);
+    s->rx.put_bit(s->rx.put_bit_user_data, SIG_STATUS_TRAINING_FAILED);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_rate_step_down(v34_state_t *s)
+{
+    int n;
+
+    /* After a failure, the recipient asks for a lower data rate next time */
+    if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+        return;
+    /*endif*/
+    n = (s->rx.hdx_rate_in_use > 0)  ?  s->rx.hdx_rate_in_use  :  s->rx.hdx_rate_limit;
+    if (s->rx.hdx_rate_limit > 0  &&  s->rx.hdx_rate_limit < n)
+        n = s->rx.hdx_rate_limit;
+    /*endif*/
+    /* V.34 Table 7: 2400bit/s is only valid at 2400 baud */
+    if (n > ((s->rx.baud_rate == V34_BAUD_RATE_2400)  ?  1  :  2))
+    {
+        s->rx.hdx_rate_limit = n - 1;
+        span_log(&s->logging, SPAN_LOG_FLOW, "Tx - next data rate limit %dbps\n", 2400*s->rx.hdx_rate_limit);
+    }
+    /*endif*/
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_cc_retrain(v34_state_t *s, const char *why)
+{
+    /* V.34/12.8.1: initiate a control channel retrain */
+    if (s->tx.duplex  ||  s->tx.stage == V34_TX_STAGE_HDX_AC)
+        return;
+    /*endif*/
+    if (++s->tx.retrains > V34_HDX_MAX_RETRAINS)
+    {
+        v34_tx_give_up(s);
+        return;
+    }
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - control channel retrain %d (%s)\n", s->tx.retrains, why);
+    hdx_rate_step_down(s);
+    v34_rx_cc_listen_for_pph(&s->rx);
+    s->tx.silence_next = NULL;
+    s->tx.tone_duration = 0;
+    s->tx.cc_data = false;
+    s->tx.hdx_resync = false;
+    s->tx.ac_symbols = 0;
+    s->tx.cc_watchdog = 0;
+    s->tx.current_get_bit = s->tx.get_bit;
+    s->tx.current_modulator = V34_MODULATION_CC;
+    s->tx.stage = V34_TX_STAGE_HDX_AC;
+    s->tx.current_getbaud = get_ac_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_hdx_phase3_restart(v34_state_t *s)
+{
+    /* V.34/12.3.3, at the source: the recipient has sent its tone (or a new INFOh) instead
+       of PPh, because S did not come or TRN was poor. Stop what we are sending, send our
+       tone, and when INFOh arrives start phase 3 again (12.2.1.1.4 and 12.2.2.2.4). */
+    if (++s->tx.hdx_p3_retries > V34_HDX_MAX_P3_RETRIES)
+    {
+        span_log(&s->logging, SPAN_LOG_WARNING, "Tx - the recipient asked for phase 3 again %d times\n", s->tx.hdx_p3_retries - 1);
+        s->tx.retrains = V34_HDX_MAX_RETRAINS + 1;
+        v34_tx_give_up(s);
+        return;
+    }
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - phase 3 again (%d), our tone until INFOh\n", s->tx.hdx_p3_retries);
+    s->tx.pri_phase = 0;
+    s->tx.silence_next = NULL;
+    s->tx.cc_data = false;
+    s->tx.cc_watchdog = 0;
+    s->tx.ac_symbols = 0;
+    s->tx.hdx_resync = false;
+    s->tx.current_get_bit = s->tx.get_bit;
+    /* The new INFOh sets the power reduction again */
+    s->tx.gain = s->tx.nominal_gain;
+    hdx_post_l2_tone_init(s);
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_hdx_recipient_retry(v34_state_t *s, const char *why)
+{
+    /* V.34/12.3.3, at the recipient: send our tone, and after the source's tone, INFOh
+       again (12.2.1.2.6 and 12.2.2.1.6). The receiver has already been set to look for
+       the source's tone. */
+    if (++s->tx.hdx_p3_retries > V34_HDX_MAX_P3_RETRIES)
+    {
+        span_log(&s->logging, SPAN_LOG_WARNING, "Tx - phase 3 failed %d times (%s)\n", s->tx.hdx_p3_retries - 1, why);
+        s->tx.retrains = V34_HDX_MAX_RETRAINS + 1;
+        v34_tx_give_up(s);
+        return;
+    }
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - our tone, then INFOh again (%d)\n", s->tx.hdx_p3_retries);
+    s->tx.silence_next = NULL;
+    s->tx.tone_duration = 0;
+    s->tx.current_modulator = V34_MODULATION_CC;
+    s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
+    s->tx.stage = V34_TX_STAGE_HDX_SECOND_TONE;
+    s->tx.current_getbaud = get_hdx_tone_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+void v34_tx_cc_ac_detected(v34_state_t *s)
+{
+    /* V.34/12.8.2: respond to the far end's retrain, unless we are already doing so. A
+       retrain is of the control channel, so not while we send the primary channel. The
+       far end keeps sending AC, so we will answer it once the page is out. */
+    if (s->tx.current_modulator != V34_MODULATION_CC  &&  s->tx.current_modulator != V34_MODULATION_SILENCE)
+        return;
+    /*endif*/
+    switch (s->tx.stage)
+    {
+    case V34_TX_STAGE_HDX_PPH:
+        return;
+    case V34_TX_STAGE_HDX_SECOND_ALT:
+    case V34_TX_STAGE_HDX_MPH:
+        /* The initiator is still sending AC, so it missed our PPh. Send it again. */
+        {
+            int watchdog;
+
+            /* Keep the watchdog running, so endless AC still ends in a retrain, which
+               counts towards giving up */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - AC still there, so PPh again\n");
+            watchdog = s->tx.cc_watchdog;
+            pph_baud_init(s);
+            s->tx.cc_watchdog = watchdog;
+        }
+        return;
+    }
+    /*endswitch*/
+    if (s->tx.stage != V34_TX_STAGE_HDX_AC)
+    {
+        if (++s->tx.retrains > V34_HDX_MAX_RETRAINS)
+        {
+            v34_tx_give_up(s);
+            return;
+        }
+        /*endif*/
+        hdx_rate_step_down(s);
+    }
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - answering the far end's control channel retrain\n");
+    v34_rx_cc_listen_for_pph(&s->rx);
+    s->tx.silence_next = NULL;
+    s->tx.tone_duration = 0;
+    s->tx.cc_data = false;
+    s->tx.hdx_resync = false;
+    s->tx.current_get_bit = s->tx.get_bit;
+    pph_baud_init(s);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void sh_baud_init_v(void *user_data)
+{
+    sh_baud_init((v34_state_t *) user_data);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void hdx_primary_resync_init(void *user_data)
+{
+    v34_state_t *s;
+
+    /* V.34/12.5.1: after 70ms of silence, S for 128T, S-bar for 16T, PP, B1 and then data */
+    s = (v34_state_t *) user_data;
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel resynchronisation\n");
+    s->tx.hdx_resync = true;
+    s->tx.cc_data = false;
+    s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.current_getbaud = get_s_not_s_baud;
+    s->tx.stage = V34_TX_STAGE_FIRST_S;
+    s->tx.seq_count = 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+static complex_sig_t get_cc_turn_off_baud(v34_state_t *s)
+{
+    int q;
+
+    /* V.34/12.6.3: 4T of scrambled ones */
+    q = diff_2bits(s, 1, 1);
+    if (++s->tx.seq_count >= 4)
+    {
+        s->tx.cc_data = false;
+        if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+        {
+            /* V.34/12.6.3.1 and 12.5.1 */
+            s->tx.silence_next = hdx_primary_resync_init;
+            tx_silence_init(s, 70);
+        }
+        else
+        {
+            /* V.34/12.6.3.2: the recipient goes quiet, and receives the primary channel */
+            span_log(&s->logging, SPAN_LOG_FLOW, "Tx - control channel off, silent\n");
+            s->tx.silence_next = NULL;
+            tx_silence_init(s, 3600000);
+        }
+        /*endif*/
+    }
+    /*endif*/
+    return quadrant_point(q);
+}
+/*- End of function --------------------------------------------------------*/
+
+static void cc_turn_off_init(v34_state_t *s)
+{
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - control channel turn-off\n");
+    s->tx.seq_count = 0;
+    s->tx.stage = V34_TX_STAGE_HDX_CC_TURN_OFF;
+    s->tx.current_getbaud = get_cc_turn_off_baud;
+}
+/*- End of function --------------------------------------------------------*/
+
+static void pri_turn_off_init(v34_state_t *s)
+{
+    /* V.34/12.5.3.1: 35ms of scrambled ones, then the control channel resynchronisation */
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - primary channel turn-off\n");
+    s->tx.current_get_bit = fake_get_bit;
+    s->tx.turn_off_symbols = 35*baud_rate_parameters[s->tx.baud_rate].baud_rate/1000;
+    s->tx.stage = V34_TX_STAGE_HDX_PRI_TURN_OFF;
 }
 /*- End of function --------------------------------------------------------*/
 
 static void e_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - e_baud_init()\n");
-    s->tx.tone_duration = 0;
+    s->tx.seq_count = 0;
     s->tx.stage = V34_TX_STAGE_HDX_E;
     s->tx.current_getbaud = get_e_baud;
 }
@@ -2521,13 +3748,16 @@ static complex_sig_t get_pph_baud(v34_state_t *s)
     if (++s->tx.tone_duration == PPH_SYMBOLS*PPH_REPEATS)
         second_alt_baud_init(s);
     /*endif*/
-    return pph_symbols[i];
+    /* PPh goes at the same level as the other control channel signals */
+    return complex_sig_set(TRAINING_SCALE(TRAINING_AMP*pph_symbols[i].re), TRAINING_SCALE(TRAINING_AMP*pph_symbols[i].im));
 }
 /*- End of function --------------------------------------------------------*/
 
 static void pph_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - pph_baud_init()\n");
+    s->tx.silence_next = NULL;
+    s->tx.cc_watchdog = 0;
     s->tx.tone_duration = 0;
     s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.stage = V34_TX_STAGE_HDX_PPH;
@@ -2546,24 +3776,12 @@ static complex_sig_t get_second_alt_baud(v34_state_t *s)
     bit = scramble(&s->tx, 0);
     bit = (scramble(&s->tx, 1) << 1) | bit;
     s->tx.diff = (s->tx.diff + bit) & 3;
+    /* V.34/12.4.1.1 and 12.4.2.3: ALT lasts at least 16T. MPh follows once the far end's
+       PPh has been seen, and the recipient must start MPh within 120T. */
     if (++s->tx.tone_duration >= 16)
     {
-        /* We have reached the absolute minimum allowed for the duration of ALT */
-        if (s->tx.tone_duration >= 120)
-        {
-            /* TODO: Should allow for early termination. */
-            if (1)
-            {
-                /* Control channel training */
-                mp_or_mph_baud_init(s);
-            }
-            else
-            {
-                /* Control channel resynchronisation */
-                e_baud_init(s);
-            }
-            /*endif*/
-        }
+        if (s->rx.cc_pph_seen  ||  (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  &&  s->tx.tone_duration >= 120))
+            mp_or_mph_baud_init(s);
         /*endif*/
     }
     /*endif*/
@@ -2575,7 +3793,7 @@ static void second_alt_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - second_alt_baud_init()\n");
     s->tx.tone_duration = 0;
-    s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.scramble_reg = 0;
     s->tx.diff = 0;
     s->tx.stage = V34_TX_STAGE_HDX_SECOND_ALT;
@@ -2594,16 +3812,16 @@ static complex_sig_t get_first_alt_baud(v34_state_t *s)
     bit = scramble(&s->tx, 0);
     bit = (scramble(&s->tx, 1) << 1) | bit;
     s->tx.diff = (s->tx.diff + bit) & 3;
-    if (++s->tx.tone_duration >= 16)
+    /* V.34/12.6.1.4 and 12.6.2.2: ALT lasts at least 16T, and E follows once the far
+       end's Sh and Sh-bar have been seen. */
+    if (++s->tx.tone_duration >= 16  &&  s->rx.cc_sh_seen)
     {
-        /* We have reached the absolute minimum allowed for the duration of ALT */
-        if (s->tx.tone_duration >= 120)
-        {
-            /* TODO: Should allow for early termination. */
-            /* Control channel training */
-            pph_baud_init(s);
-        }
-        /*endif*/
+        e_baud_init(s);
+    }
+    else if (s->tx.tone_duration >= V34_HDX_CC_TIMEOUT)
+    {
+        /* V.34/12.6.1.5 and 12.6.2.5 */
+        v34_tx_cc_retrain(s, "no Sh or E from the far end after 3s");
     }
     /*endif*/
     return training_constellation_4[s->tx.diff];
@@ -2614,7 +3832,7 @@ static void first_alt_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - first_alt_baud_init()\n");
     s->tx.tone_duration = 0;
-    s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.scramble_reg = 0;
     s->tx.diff = 0;
     s->tx.stage = V34_TX_STAGE_HDX_FIRST_ALT;
@@ -2646,11 +3864,12 @@ static complex_sig_t get_sh_baud(v34_state_t *s)
 
 static void sh_baud_init(v34_state_t *s)
 {
-    /* This is the beginning of half-duplex control channel startup */
+    /* V.34/12.6: the start of control channel resynchronisation */
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - sh_baud_init()\n");
+    s->tx.cc_watchdog = 0;
     s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
     s->tx.tone_duration = 0;
-    s->tx.current_modulator = V34_MODULATION_V34;
+    s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.stage = V34_TX_STAGE_HDX_SH;
     s->tx.current_getbaud = get_sh_baud;
 }
@@ -2696,23 +3915,41 @@ static int tx_v34_modulation(v34_state_t *s, int16_t amp[], int max_len)
     const tx_shaper_t *shaper;
     int num;
     int den;
-    int i;
     int sample;
+    bool switched;
 
     /* The V.34 modulator. */
-printf("ZZZ baud rate %d\n", s->tx.baud_rate);
+V34_DEBUG_PRINTF("ZZZ baud rate %d\n", s->tx.baud_rate);
     num = s->tx.parms.samples_per_symbol_numerator;
     den = s->tx.parms.samples_per_symbol_denominator;
     shaper = v34_tx_shapers[s->tx.baud_rate];
-    for (sample = 0;  sample < max_len;  sample++)
+    /* If a stage ends with a change of modulator, finish the sample in hand, and leave
+       the rest of the buffer to the new modulator */
+    switched = false;
+    for (sample = 0;  sample < max_len  &&  !switched;  sample++)
     {
         if ((s->tx.baud_phase += den) >= num)
         {
             s->tx.baud_phase -= num;
             v = s->tx.current_getbaud(s);
+            switched = (s->tx.current_modulator != V34_MODULATION_V34);
+            if (switched  &&  s->tx.current_modulator == V34_MODULATION_SILENCE  &&  s->tx.current_getbaud != get_drain_baud)
+            {
+                /* Let the pulse shaping filter empty, so the last symbols go out whole,
+                   and take that time from the silence */
+                s->tx.current_modulator = V34_MODULATION_V34;
+                s->tx.drain_count = V34_TX_DRAIN_BAUDS;
+                s->tx.tone_duration -= V34_TX_DRAIN_BAUDS*SAMPLE_RATE/(baud_rate_parameters[s->tx.baud_rate].baud_rate);
+                if (s->tx.tone_duration < 0)
+                    s->tx.tone_duration = 0;
+                /*endif*/
+                s->tx.current_getbaud = get_drain_baud;
+                switched = false;
+            }
+            /*endif*/
             s->tx.rrc_filter_re[s->tx.rrc_filter_step] = v.re;
             s->tx.rrc_filter_im[s->tx.rrc_filter_step] = v.im;
-printf("V.34 baud %10.5f %10.5f - %10.5f\n", s->tx.rrc_filter_re[s->tx.rrc_filter_step], s->tx.rrc_filter_im[s->tx.rrc_filter_step], s->tx.gain);
+V34_DEBUG_PRINTF("V.34 baud %10.5f %10.5f - %10.5f\n", s->tx.rrc_filter_re[s->tx.rrc_filter_step], s->tx.rrc_filter_im[s->tx.rrc_filter_step], s->tx.gain);
             if (++s->tx.rrc_filter_step >= V34_TX_FILTER_STEPS)
                 s->tx.rrc_filter_step = 0;
             /*endif*/
@@ -2735,19 +3972,16 @@ printf("V.34 baud %10.5f %10.5f - %10.5f\n", s->tx.rrc_filter_re[s->tx.rrc_filte
         i = (x.re*z.re - x.im*z.im) >> 15;
         amp[sample] = (int16_t) ((i*s->tx.gain) >> 15);
 #else
-        x = zero;
-        for (i = 0;  i < V34_TX_FILTER_STEPS;  i++)
-        {
-            x.re += shaper[num - 1 - s->tx.baud_phase][i]*s->tx.rrc_filter_re[i + s->tx.rrc_filter_step];
-            x.im += shaper[num - 1 - s->tx.baud_phase][i]*s->tx.rrc_filter_im[i + s->tx.rrc_filter_step];
-        }
-        /*endfor*/
+        /* The filter buffers are circular, and only V34_TX_FILTER_STEPS long */
+        x.re = vec_circular_dot_prodf(s->tx.rrc_filter_re, shaper[num - 1 - s->tx.baud_phase], V34_TX_FILTER_STEPS, s->tx.rrc_filter_step);
+        x.im = vec_circular_dot_prodf(s->tx.rrc_filter_im, shaper[num - 1 - s->tx.baud_phase], V34_TX_FILTER_STEPS, s->tx.rrc_filter_step);
         /* Now create and modulate the carrier */
         z = dds_complexf(&(s->tx.carrier_phase), s->tx.v34_carrier_phase_rate);
-        /* Don't bother saturating. We should never clip. */
-        amp[sample] = (int16_t) lfastrintf((x.re*z.re - x.im*z.im)*s->tx.gain);
+        /* Data mode peaks (non-linear encoding, large constellations) can exceed the
+           range, so saturate rather than let the value wrap */
+        amp[sample] = fsaturatef((x.re*z.re - x.im*z.im)*s->tx.gain);
 #endif
-printf("V.34 sample %d\n", amp[sample]);
+V34_DEBUG_PRINTF("V.34 sample %d\n", amp[sample]);
     }
     /*endfor*/
     return sample;
@@ -2768,18 +4002,73 @@ static int tx_cc_modulation(v34_state_t *s, int16_t amp[], int max_len)
     float famp;
 #endif
     int sample;
+    bool switched;
 
     /* The V.22bis like split band modulator for configuration data and the
        half-duplex control channel. */
-    for (sample = 0;  sample < max_len;  sample++)
+    /* The primary channel modulator uses a longer filter buffer. Keep inside ours if we
+       have just switched from that. */
+    if (s->tx.rrc_filter_step >= V34_INFO_TX_FILTER_STEPS)
+        s->tx.rrc_filter_step = 0;
+    /*endif*/
+    /* If a stage ends with a change of modulator, finish the sample in hand, and leave
+       the rest of the buffer to the new modulator */
+    switched = false;
+    for (sample = 0;  sample < max_len  &&  !switched;  sample++)
     {
         if ((s->tx.baud_phase += 3) >= 40)
         {
             s->tx.baud_phase -= 40;
+            if (!s->tx.duplex)
+            {
+                if (s->tx.stage == V34_TX_STAGE_HDX_CC_DATA  &&  s->rx.mp_seen >= 2)
+                {
+                    /* Both ends are on the control channel, so all is well */
+                    s->tx.cc_watchdog = 0;
+                    s->tx.retrains = 0;
+                    s->tx.ac_periods = 0;
+                }
+                else if (s->tx.stage >= V34_TX_STAGE_HDX_SH
+                         &&
+                         s->tx.stage <= V34_TX_STAGE_HDX_CC_DATA
+                         &&
+                         ++s->tx.cc_watchdog >= V34_HDX_CC_TIMEOUT + 600)
+                {
+                    v34_tx_cc_retrain(s, "the control channel did not come up");
+                }
+                /*endif*/
+            }
+            /*endif*/
             v = s->tx.current_getbaud(s);
+            switched = (s->tx.current_modulator != V34_MODULATION_CC);
+            if (switched  &&  s->tx.current_modulator == V34_MODULATION_SILENCE  &&  s->tx.current_getbaud != get_drain_baud)
+            {
+                /* Let the pulse shaping filter empty, so the last symbols go out whole,
+                   and take that time from the silence */
+                s->tx.current_modulator = V34_MODULATION_CC;
+                s->tx.drain_count = V34_CC_TX_DRAIN_BAUDS;
+                s->tx.tone_duration -= V34_CC_TX_DRAIN_BAUDS*SAMPLE_RATE/(600);
+                if (s->tx.tone_duration < 0)
+                    s->tx.tone_duration = 0;
+                /*endif*/
+                s->tx.current_getbaud = get_drain_baud;
+                switched = false;
+            }
+            else if (switched  &&  s->tx.current_modulator == V34_MODULATION_L1_L2  &&  s->tx.current_getbaud != get_hold_baud)
+            {
+                /* L1/L2 writes samples directly, so whatever is still in the pulse shaping
+                   filter would be lost. Keep the tone going until the symbols already sent
+                   have reached the output (V.34/11.2.1.1.6, 11.2.1.2.6, 12.2.1.1.3 and
+                   12.2.2.2.3 all need 10ms of tone after the phase reversal, before L1). */
+                s->tx.current_modulator = V34_MODULATION_CC;
+                s->tx.hold_count = (V34_INFO_TX_FILTER_STEPS + 1)/2;
+                s->tx.current_getbaud = get_hold_baud;
+                switched = false;
+            }
+            /*endif*/
             s->tx.rrc_filter_re[s->tx.rrc_filter_step] = v.re;
             s->tx.rrc_filter_im[s->tx.rrc_filter_step] = v.im;
-printf("CC baud %10.5f %10.5f - %10.5f\n",
+V34_DEBUG_PRINTF("CC baud %10.5f %10.5f - %10.5f\n",
        s->tx.rrc_filter_re[s->tx.rrc_filter_step],
        s->tx.rrc_filter_im[s->tx.rrc_filter_step],
        s->tx.gain);
@@ -2818,7 +4107,7 @@ printf("CC baud %10.5f %10.5f - %10.5f\n",
         /* Don't bother saturating. We should never clip. */
         amp[sample] = (int16_t) lfastrintf(famp*s->tx.gain);
 #endif
-printf("CC sample %d\n", amp[sample]);
+V34_DEBUG_PRINTF("CC sample %d\n", amp[sample]);
     }
     return sample;
 }
@@ -2834,6 +4123,14 @@ static int tx_silence(v34_state_t *s, int16_t amp[], int max_len)
         {
             s->tx.training_stage = 0x101;
             transmission_preamble_init(s);
+        }
+        else if (s->tx.silence_next)
+        {
+            void (*next)(void *s);
+
+            next = s->tx.silence_next;
+            s->tx.silence_next = NULL;
+            next(s);
         }
         /*endif*/
     }
@@ -2900,6 +4197,7 @@ SPAN_DECLARE(void) v34_tx_power(v34_state_t *s, float power)
 #else
     s->tx.gain = 0.223f*db_to_amplitude_ratio(power - DBM0_MAX_SINE_POWER)*32768.0f/TX_PULSESHAPER_GAIN;
 #endif
+    s->tx.nominal_gain = s->tx.gain;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2998,14 +4296,46 @@ SPAN_DECLARE(int) v34_half_duplex_change_mode(v34_state_t *s, int mode)
         s->half_duplex_source = mode;
         break;
     case V34_HALF_DUPLEX_CONTROL_CHANNEL:
+        /* The source, sending primary channel data, ends it (V.34/12.5.3.1). The recipient
+           goes back to the control channel by itself, when the primary channel signal ends. */
+        if (s->tx.duplex)
+            return -1;
+        /*endif*/
+        if (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE
+            &&
+            s->tx.current_modulator == V34_MODULATION_SILENCE
+            &&
+            s->rx.current_demodulator == V34_MODULATION_V34)
+        {
+            /* The recipient needs to talk, while waiting for a primary channel which has not
+               come. The only way back is a control channel retrain (V.34/12.8). */
+            v34_tx_cc_retrain(s, "the recipient needs the control channel");
+            return 0;
+        }
+        /*endif*/
+        if (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  ||  s->tx.stage != V34_TX_STAGE_DATA)
+            return -1;
+        /*endif*/
         s->rx.half_duplex_state =
         s->tx.half_duplex_state =
         s->half_duplex_state = mode;
+        pri_turn_off_init(s);
         break;
     case V34_HALF_DUPLEX_PRIMARY_CHANNEL:
+        /* Either modem, on the control channel, ends it (V.34/12.6.3). The source then
+           sends the primary channel, and the recipient receives it. */
+        if (s->tx.duplex  ||  s->tx.stage != V34_TX_STAGE_HDX_CC_DATA)
+            return -1;
+        /*endif*/
         s->rx.half_duplex_state =
         s->tx.half_duplex_state =
         s->half_duplex_state = mode;
+        cc_turn_off_init(s);
+        if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
+            v34_rx_cc_off(&s->rx);
+        else
+            v34_rx_primary_resync_start(&s->rx);
+        /*endif*/
         break;
     case V34_HALF_DUPLEX_SILENCE:
         s->rx.half_duplex_state =
@@ -3024,6 +4354,10 @@ static int v34_tx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_
     s->tx.bit_rate = bit_rate;
     s->tx.baud_rate = baud_rate;
     s->tx.high_carrier = high_carrier;
+    s->tx.hold_count = 0;
+    s->tx.hdx_restarts = 0;
+    s->tx.hdx_info0_repeats = 0;
+    s->tx.hdx_p3_retries = 0;
 
     s->tx.v34_carrier_phase_rate = dds_phase_ratef(carrier_frequency(s->tx.baud_rate, s->tx.high_carrier));
     if (s->calling_party)
@@ -3060,9 +4394,12 @@ static int v34_tx_restart(v34_state_t *s, int baud_rate, int bit_rate, int high_
 
     s->tx.line_probe_step = 0;
     s->tx.line_probe_cycles = 0;
+    /* Undo any power reduction a previous INFOh asked for */
+    s->tx.gain = s->tx.nominal_gain;
     s->tx.line_probe_scaling = 0.0008f*s->tx.gain;
 
     s->tx.training_stage = 0x100;
+    s->tx.pri_phase = 0;
     tx_silence_init(s, 75);
 
     s->tx.v0_pattern = 0;

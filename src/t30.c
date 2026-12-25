@@ -346,6 +346,10 @@ enum
     carrier to pass, before continuing. This timer is specified as 200ms, but no tolerance is specified.
     It is unnamed in T.30. Here we term it T4_DROPPED */
 #define DEFAULT_TIMER_T4_DROPPED        200
+/*! On the V.34 control channel, a corrupt frame whose address and control octets still
+    say it was the final frame of a response is the end of that response, as the carrier
+    drop is with V.21. Repeat the command after the same 200ms as T4-dropped. */
+#define DEFAULT_TIMER_T4_V34_BAD        DEFAULT_TIMER_T4_DROPPED
 
 /*! Timer T4C is a fake timer state for internal use */
 
@@ -1389,6 +1393,12 @@ int t30_build_dis_or_dtc(t30_state_t *s)
     if ((s->iaf & T30_IAF_MODE_T38))
         set_ctrl_bit(s->local_dis_dtc_frame, T30_DIS_BIT_T38);
     /*endif*/
+#if defined(SPANDSP_SUPPORT_V34)
+    /* Bit 6 says we can do V.8, which we only run for V.34 half-duplex */
+    if ((s->supported_modems & T30_SUPPORT_V34HDX)  &&  !s->v8_not_offered)
+        set_ctrl_bit(s->local_dis_dtc_frame, T30_DIS_BIT_V8_CAPABILITY);
+    /*endif*/
+#endif
     /* No 3G mobile  */
     /* No V.8 */
     /* 256 octets preferred - don't bother making this optional, as everything uses 256 */
@@ -1749,8 +1759,11 @@ static int build_dcs(t30_state_t *s)
     }
     /*endif*/
 #endif
-    /* Set to required modem rate */
-    s->dcs_frame[4] |= fallback_sequence[s->current_fallback].dcs_code;
+    /* Set to required modem rate. With V.34 the modem chooses the rate, and bits 11 to 14
+       are set to 0 (T.30 Table 2, note 33). */
+    if (!s->v34_mode)
+        s->dcs_frame[4] |= fallback_sequence[s->current_fallback].dcs_code;
+    /*endif*/
 
     /* Select the compression to use. */
     use_bilevel = true;
@@ -3109,6 +3122,63 @@ static void unexpected_non_final_frame(t30_state_t *s, const uint8_t *msg, int l
 }
 /*- End of function --------------------------------------------------------*/
 
+static bool v34_awaiting_response(t30_state_t *s)
+{
+    /* States where we sent a command, and T4 waits for its response. T4 also runs where
+       we are the answerer (e.g. waiting for DCN after MCF), and there a repeat is ours to
+       give only on a valid command (T.30 5.4.1). */
+    switch (s->state)
+    {
+    case T30_STATE_R:
+    case T30_STATE_D_POST_TCF:
+    case T30_STATE_II_Q:
+    case T30_STATE_IV_PPS_NULL:
+    case T30_STATE_IV_PPS_Q:
+    case T30_STATE_IV_PPS_RNR:
+    case T30_STATE_IV_EOR:
+    case T30_STATE_IV_EOR_RNR:
+    case T30_STATE_IV_CTC:
+        return true;
+    }
+    /*endswitch*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
+static bool v34_late_response(t30_state_t *s, const uint8_t *msg)
+{
+    /* The V.34 control channel receiver is always on, unlike V.21's, so a response that
+       crossed with our repeat of the command (ours or the far end's T4 ran out just as the
+       other went) really does arrive, after the first copy has already moved us on. It
+       answers a command that has been answered, so let it go, rather than calling it a
+       protocol error and dropping a call that is going well. */
+    if (!s->v34_mode)
+        return false;
+    /*endif*/
+    /* In state IV we are sending a page, so only a copy of the response that brought us
+       here can be late. Anything else stays unexpected. */
+    if (s->state == T30_STATE_IV  &&  (msg[2] & 0xFE) != s->last_rx_final_fcf)
+        return false;
+    /*endif*/
+    switch (msg[2] & 0xFE)
+    {
+    case T30_MCF:
+    case T30_PPR:
+    case T30_RNR:
+    case T30_CFR:
+    case T30_RTP:
+    case T30_RTN:
+    case T30_PIP:
+    case T30_PIN:
+    case T30_ERR:
+        span_log(&s->logging, SPAN_LOG_FLOW, "V.34: %s again in state %s, a late copy of an answered response. Ignored\n", t30_frametype(msg[2]), state_names[s->state]);
+        return true;
+    }
+    /*endswitch*/
+    return false;
+}
+/*- End of function --------------------------------------------------------*/
+
 static void unexpected_final_frame(t30_state_t *s, const uint8_t *msg, int len)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Unexpected %s frame in state %s\n", t30_frametype(msg[2]), state_names[s->state]);
@@ -3280,6 +3350,20 @@ static int process_rx_dcs(t30_state_t *s, const uint8_t *msg, int len)
         }
         /*endif*/
         s->operation_in_progress = OPERATION_IN_PROGRESS_T4_RX;
+    }
+    /*endif*/
+    if (s->v34_mode)
+    {
+        /* T.30 Annex F: there is no TCF with V.34. Confirm straight away. */
+        if (!s->error_correcting_mode)
+            span_log(&s->logging, SPAN_LOG_WARNING, "V.34 without ECM, which T.30 Annex F does not allow\n");
+        /*endif*/
+        s->short_train = true;
+        rx_start_page(s);
+        set_phase(s, T30_PHASE_B_TX);
+        set_state(s, T30_STATE_F_CFR);
+        send_cfr_sequence(s, true);
+        return 0;
     }
     /*endif*/
     if (!(s->iaf & T30_IAF_MODE_NO_TCF))
@@ -3721,6 +3805,7 @@ static void process_rx_fcd(t30_state_t *s, const uint8_t *msg, int len)
 {
     int frame_no;
 
+    s->v34_fcd_count++;
     /* Facsimile coded data */
     if (len < 4)
     {
@@ -3943,6 +4028,9 @@ static void process_state_b(t30_state_t *s, const uint8_t *msg, int len)
         process_rx_fnv(s, msg, len);
         break;
     default:
+        if (v34_late_response(s, msg))
+            break;
+        /*endif*/
         /* We don't know what to do with this. */
         unexpected_final_frame(s, msg, len);
         break;
@@ -3968,6 +4056,9 @@ static void process_state_c(t30_state_t *s, const uint8_t *msg, int len)
         process_rx_fnv(s, msg, len);
         break;
     default:
+        if (v34_late_response(s, msg))
+            break;
+        /*endif*/
         /* We don't know what to do with this. */
         unexpected_final_frame(s, msg, len);
         break;
@@ -4474,6 +4565,38 @@ static void process_state_f_post_rcp_mcf(t30_state_t *s, const uint8_t *msg, int
     {
     case T30_CRP:
         repeat_last_command(s);
+        break;
+    case T30_PPS:
+        /* Only the PPS we have just answered: the same post page message, for the last
+           page (the page count may or may not have moved on yet) */
+        if (len < 7
+            ||
+            (msg[3] & 0xFE) != s->last_pps_fcf2
+            ||
+            (msg[4] != (s->rx_page_number & 0xFF)  &&  msg[4] != ((s->rx_page_number - 1) & 0xFF)))
+        {
+            unexpected_final_frame(s, msg, len);
+            break;
+        }
+        /*endif*/
+        /* Fall through */
+    case T30_EOP:
+    case T30_PRI_EOP:
+        /* Our MCF for the last page did not reach the sender, so it asked again. The page
+           is already stored, so give the same answer again, rather than ending the call
+           with both ends thinking it failed. The sender's retry limit bounds this. */
+        if (s->phase == T30_PHASE_D_TX)
+        {
+            /* Our own T4 has just sent MCF again, and it is still going out */
+            span_log(&s->logging, SPAN_LOG_FLOW, "%s again after our MCF, which is being sent again already\n", t30_frametype(msg[2]));
+            break;
+        }
+        /*endif*/
+        span_log(&s->logging, SPAN_LOG_FLOW, "%s again after our MCF. Sending MCF again\n", t30_frametype(msg[2]));
+        /* We are receiving, so turn round first, as every other response does */
+        queue_phase(s, T30_PHASE_D_TX);
+        set_state(s, T30_STATE_F_POST_RCP_MCF);
+        send_simple_frame(s, T30_MCF);
         break;
     case T30_FNV:
         process_rx_fnv(s, msg, len);
@@ -4982,6 +5105,9 @@ static void process_state_iv(t30_state_t *s, const uint8_t *msg, int len)
         process_rx_fnv(s, msg, len);
         break;
     default:
+        if (v34_late_response(s, msg))
+            break;
+        /*endif*/
         /* We don't know what to do with this. */
         unexpected_final_frame(s, msg, len);
         break;
@@ -5804,6 +5930,7 @@ static void process_rx_control_msg(t30_state_t *s, const uint8_t *msg, int len)
             break;
         }
         /*endswitch*/
+        s->last_rx_final_fcf = msg[2] & 0xFE;
     }
     /*endif*/
 }
@@ -5811,7 +5938,9 @@ static void process_rx_control_msg(t30_state_t *s, const uint8_t *msg, int len)
 
 static void queue_phase(t30_state_t *s, int phase)
 {
-    if (s->rx_signal_present)
+    /* With V.34 (T.30 Annex F) the control channel carrier stays up, so there is no carrier
+       drop to wait for */
+    if (s->rx_signal_present  &&  !s->v34_mode)
     {
         /* We need to wait for that signal to go away */
         if (s->next_phase != T30_PHASE_IDLE)
@@ -5825,6 +5954,10 @@ static void queue_phase(t30_state_t *s, int phase)
         }
         /*endif*/
         s->next_phase = phase;
+        /* On a noisy line the receiver may never see the carrier go, so do not wait
+           for ever. The far end's T4 is 3s, so by 4s it has given up on our answer and
+           will repeat its command anyway. */
+        s->queued_phase_timer = milliseconds_to_samples(4000);
         span_log(&s->logging, SPAN_LOG_FLOW, "Queuing phase %s\n", phase_names[s->next_phase]);
     }
     else
@@ -5859,6 +5992,7 @@ static void set_phase(t30_state_t *s, int phase)
     s->rx_frame_received = false;
     s->phase = phase;
     s->next_phase = T30_PHASE_IDLE;
+    s->queued_phase_timer = 0;
     switch (phase)
     {
     case T30_PHASE_A_CED:
@@ -6274,6 +6408,24 @@ static void timer_t2_expired(t30_state_t *s)
         return;
     case T30_STATE_F_DOC_ECM:
     case T30_STATE_F_DOC_NON_ECM:
+        if (s->v34_fcd_count != s->v34_fcd_count_at_t2)
+        {
+            s->v34_fcd_count_at_t2 = s->v34_fcd_count;
+            s->v34_t2_restarts = 0;
+        }
+        /*endif*/
+        /* With V.34 (T.30 Annex F) there is no going back to phase B here. Whether or
+           not the primary channel was received, the source follows it with a command on
+           the control channel, and the modem goes back there by itself to hear it. A
+           256 frame ECM block at 4800bps takes nearly 2 minutes, so allow that long
+           without a new frame, but not for ever. */
+        if (s->v34_mode  &&  ++s->v34_t2_restarts <= 20)
+        {
+            span_log(&s->logging, SPAN_LOG_FLOW, "V.34: still waiting for the page or the command after it (%d)\n", s->v34_t2_restarts);
+            timer_t2_start(s);
+            return;
+        }
+        /*endif*/
         /* While waiting for FAX page */
         t30_set_status(s, T30_ERR_RX_T2EXPFAX);
         break;
@@ -6931,7 +7083,9 @@ static void t30_hdlc_rx_status(void *user_data, int status)
         /*endif*/
         /* 5.4.3.1 Timer T2 is reset if flag is received. Timer T2_FLAGGED must be started. */
         /* Unstated, but implied, is that timer T4 and T4_FLAGGED are handled the same way. */
-        if (s->timer_t2_t4 > 0)
+        /* In V.34 mode the control channel idles with flags (T.30 Annex F), so they do not
+           show that a response is on its way. */
+        if (s->timer_t2_t4 > 0  &&  !s->v34_mode)
         {
             switch(s->timer_t2_t4_is)
             {
@@ -6984,7 +7138,11 @@ SPAN_DECLARE(void) t30_hdlc_accept(void *user_data, const uint8_t *msg, int len,
     */
     if (!ok)
     {
-        span_log(&s->logging, SPAN_LOG_FLOW, "Bad HDLC CRC received\n");
+        if (s->v34_mode  &&  msg  &&  len >= 2)
+            span_log(&s->logging, SPAN_LOG_FLOW, "Bad HDLC CRC received (%d octets, %02X %02X)\n", len, msg[0], msg[1]);
+        else
+            span_log(&s->logging, SPAN_LOG_FLOW, "Bad HDLC CRC received\n");
+        /*endif*/
         if (s->phase != T30_PHASE_C_ECM_RX)
         {
             /* We either force a resend, or we wait until a resend occurs through a timeout. */
@@ -7004,6 +7162,31 @@ SPAN_DECLARE(void) t30_hdlc_accept(void *user_data, const uint8_t *msg, int len,
                 span_log(&s->logging, SPAN_LOG_FLOW, "Bad CRC and timer is %d\n", s->timer_t2_t4_is);
                 if (s->timer_t2_t4_is == TIMER_IS_T2_FLAGGED)
                     timer_t2_t4_stop(s);
+                /*endif*/
+                if (s->v34_mode
+                    &&
+                    s->timer_t2_t4_is == TIMER_IS_T4
+                    &&
+                    v34_awaiting_response(s)
+                    &&
+                    s->timer_t2_t4 > milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD))
+                {
+                    /* The V.34 control channel never drops its carrier between frames, so
+                       there is no carrier drop to start T4-dropped (T.30 5.4.3.1), and a
+                       corrupt response would cost the whole of T4. A corrupt frame alone
+                       proves nothing: stray short frames are seen where the far end's
+                       control channel starts or its HDLC stream is cut, and a slow
+                       terminal may still be working on its response. Only a frame whose
+                       address and control octets survived, and say it is a final frame,
+                       marks the end of a response. Treat that as the carrier drop, and
+                       repeat the command after T4-dropped. Anything else leaves T4 to run. */
+                    if (len >= 3  &&  msg[0] == ADDRESS_FIELD  &&  msg[1] == CONTROL_FIELD_FINAL_FRAME)
+                    {
+                        span_log(&s->logging, SPAN_LOG_FLOW, "V.34: corrupt final frame, so the response is over. Repeating the command in %dms\n", DEFAULT_TIMER_T4_V34_BAD);
+                        s->timer_t2_t4 = milliseconds_to_samples(DEFAULT_TIMER_T4_V34_BAD);
+                    }
+                    /*endif*/
+                }
                 /*endif*/
             }
             /*endif*/
@@ -7197,7 +7380,15 @@ SPAN_DECLARE(void) t30_front_end_status(void *user_data, int status)
         case T30_STATE_D:
             if (send_dcs_sequence(s, false))
             {
-                if ((s->iaf & T30_IAF_MODE_NO_TCF))
+                if (s->v34_mode)
+                {
+                    /* T.30 Annex F: there is no TCF with V.34. Wait for CFR. */
+                    s->short_train = true;
+                    set_phase(s, T30_PHASE_B_RX);
+                    timer_t4_start(s);
+                    set_state(s, T30_STATE_D_POST_TCF);
+                }
+                else if ((s->iaf & T30_IAF_MODE_NO_TCF))
                 {
                     /* Skip the trainability test */
                     s->retries = 0;
@@ -7357,6 +7548,17 @@ SPAN_DECLARE(void) t30_timer_update(t30_state_t *s, int samples)
 {
     int previous;
 
+    if (s->next_phase != T30_PHASE_IDLE  &&  s->queued_phase_timer > 0)
+    {
+        if ((s->queued_phase_timer -= samples) <= 0)
+        {
+            s->queued_phase_timer = 0;
+            span_log(&s->logging, SPAN_LOG_FLOW, "The far end's carrier did not drop. Going to phase %s anyway\n", phase_names[s->next_phase]);
+            set_phase(s, s->next_phase);
+        }
+        /*endif*/
+    }
+    /*endif*/
     if (s->timer_t0_t1 > 0)
     {
         if ((s->timer_t0_t1 -= samples) <= 0)
@@ -7532,6 +7734,23 @@ SPAN_DECLARE(void) t30_local_interrupt_request(t30_state_t *s, int state)
 SPAN_DECLARE(void) t30_remote_interrupts_allowed(t30_state_t *s, int state)
 {
     s->remote_interrupts_allowed = state;
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(void) t30_v8_answer_again(t30_state_t *s)
+{
+    /* T.30 6.1.4: the caller sent CI while we waited for an answer to DIS, so V.8
+       starts again with ANSam. Go back to phase A, as at the start of the call, so
+       DIS goes again once V.8 has finished, whether that leads to V.34 or not. */
+    span_log(&s->logging, SPAN_LOG_FLOW, "CI received. Back to phase A for V.8\n");
+    timer_t2_t4_stop(s);
+    s->timer_t0_t1 = milliseconds_to_samples(DEFAULT_TIMER_T1);
+    s->next_phase = T30_PHASE_IDLE;
+    s->rx_signal_present = false;
+    s->rx_trained = false;
+    s->rx_frame_received = false;
+    set_state(s, T30_STATE_ANSWERING);
+    set_phase(s, T30_PHASE_A_CED);
 }
 /*- End of function --------------------------------------------------------*/
 

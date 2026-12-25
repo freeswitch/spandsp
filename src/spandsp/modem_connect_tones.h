@@ -178,6 +178,12 @@ SPAN_DECLARE(modem_connect_tones_rx_state_t *) modem_connect_tones_rx_init(modem
 /*! \brief Release an instance of the modem connect tones detector.
     \param s The context.
     \return 0 for OK, else -1. */
+/*! \brief Report ANSam as soon as a 2100Hz tone with 15Hz AM has been heard for 300ms, rather than
+           after three phase reversals. For a V.8 calling side, which must start Te quickly.
+    \param s The context.
+    \param fast True for fast ANSam reporting. */
+SPAN_DECLARE(void) modem_connect_tones_rx_set_fast_ansam(modem_connect_tones_rx_state_t *s, bool fast);
+
 SPAN_DECLARE(int) modem_connect_tones_rx_release(modem_connect_tones_rx_state_t *s);
 
 /*! \brief Free an instance of the modem connect tones detector.

@@ -457,6 +457,26 @@ SPAN_DECLARE(void) t30_set_tx_file(t30_state_t *s, const char *file, int start_p
     \param iaf Bitmap of values from enum t30_iaf_mode_e. */
 SPAN_DECLARE(void) t30_set_iaf_mode(t30_state_t *s, int iaf);
 
+/*! Tell the T.30 engine whether the modem is V.34 half-duplex (T.30 Annex F), which
+    has no training check (TCF), and must use ECM.
+    \brief Set V.34 half-duplex (Annex F) operation.
+    \param s The T.30 context.
+    \param v34_mode True for V.34 half-duplex operation. */
+SPAN_DECLARE(void) t30_set_v34_mode(t30_state_t *s, bool v34_mode);
+
+/*! An answering terminal has received CI while waiting for a response to its DIS
+    (T.30 6.1.4). V.8 is starting again, so return to phase A.
+    \brief Return to phase A for V.8 after a CI.
+    \param s The T.30 context. */
+SPAN_DECLARE(void) t30_v8_answer_again(t30_state_t *s);
+
+/*! Say whether DIS offers V.8 (bit 6) when V.34 half-duplex is among the supported modems.
+    A T.38 terminal turns this off when the agreed T.38 version cannot carry V.8.
+    \brief Say whether DIS offers V.8.
+    \param s The T.30 context.
+    \param offered True to offer V.8 (the default). */
+SPAN_DECLARE(void) t30_set_v8_offered(t30_state_t *s, bool offered);
+
 /*! Specify if error correction mode (ECM) is allowed by a T.30 context.
     \brief Select ECM capability.
     \param s The T.30 context.
