@@ -58,6 +58,12 @@ run_v34_fax_test()
         echo fax_tests did not use V.34!
         exit 1
     fi
+    # Each T.38 terminal must have had the other's v34-pri-rate
+    if grep -q "T.38 terminal V.34 yes.*far rate 0$" xyzzy
+    then
+        echo fax_tests T.38 terminal did not get the far end V.34 rate!
+        exit 1
+    fi
     ${TIFFCMP} -t ${FILE} fax_tests.tif >/dev/null
     RETVAL=$?
     if [ $RETVAL != 0 ]

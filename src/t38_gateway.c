@@ -651,6 +651,10 @@ static bool v34_gw_drop_repeat(t38_gateway_state_t *s, t38_gateway_hdlc_buf_t *b
         return true;
     }
     /*endif*/
+    /* Too short to be a T.30 message. Let it through. */
+    if (b->len < 3)
+        return false;
+    /*endif*/
     if (g->last_first_len <= 0  ||  b->len != g->last_first_len  ||  memcmp(b->buf, g->last_first, b->len) != 0)
         return false;
     /*endif*/
@@ -1180,7 +1184,9 @@ static bool v34_gw_rx_indicator(t38_gateway_state_t *s, int indicator)
         break;
     }
     /*endswitch*/
-    return false;
+    /* While V.34 runs, the relay takes the channel from the data, and has no use for an
+       indicator. It must not reach the ordinary modem handling. */
+    return (g->phase == GW_V34_ACTIVE);
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -2187,7 +2193,13 @@ static int process_rx_indicator(t38_core_state_t *t, void *user_data, int indica
     /*endif*/
 
 #if defined(SPANDSP_SUPPORT_V34)
-    v34_gw_rx_indicator(s, indicator);
+    if (v34_gw_rx_indicator(s, indicator))
+    {
+        s->t38x.current_rx_field_class = T38_FIELD_CLASS_NONE;
+        t->current_rx_indicator = indicator;
+        return 0;
+    }
+    /*endif*/
 #endif
     u = &s->core.hdlc_to_modem;
     immediate = (u->in == u->out);

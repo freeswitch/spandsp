@@ -1400,7 +1400,6 @@ int t30_build_dis_or_dtc(t30_state_t *s)
     /*endif*/
 #endif
     /* No 3G mobile  */
-    /* No V.8 */
     /* 256 octets preferred - don't bother making this optional, as everything uses 256 */
     /* Ready to transmit a fax (polling) will be determined separately, and this message edited. */
     /* Ready to receive a fax will be determined separately, and this message edited. */

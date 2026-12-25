@@ -1286,7 +1286,7 @@ static void hdx_log_reversal(v34_rx_state_t *s, const char *who)
     /* What the reversal detector saw: the last 32 info bits (newest in bit 0), the
        steady bits counted, the bits with signal present, and the event it replaces */
     span_log(s->logging,
-             SPAN_LOG_FLOW,
+             SPAN_LOG_DEBUG,
              "Rx - %s reversal detail: bits %08X, persistence2 %d, signal bits %d, event %d, stage %d\n",
              who,
              s->bitstream,
@@ -1456,6 +1456,7 @@ static void hdx_recipient_retry(v34_rx_state_t *s, const char *why)
     s->persistence2 = 0;
     s->bit_count = 0;
     s->bitstream = 0;
+    s->hdx_signal_bits = 0;
     s->signal_present = false;
     t = span_container_of(s, v34_state_t, rx);
     v34_tx_hdx_recipient_retry(t, why);
@@ -1595,127 +1596,127 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
     }
     else
     {
-    switch (s->stage)
-    {
-    case V34_RX_STAGE_TONE_A:
-        /* Calling side */
-        /* A reversal is a single one after more than 20 steady bits, confirmed by 2
-           steady bits after it, so the start of an info frame (fill 1111), e.g. a
-           repeated INFO0, is not taken for one. As in half duplex, this test comes
-           before the persistence1 hold-off. */
-        if (bit == 0
-            &&
-            s->signal_present
-            &&
-            s->hdx_signal_bits >= 24
-            &&
-            (s->bitstream & 0xFFFFFF) == 0x000004)
+        switch (s->stage)
         {
-            V34_DEBUG_PRINTF("Rx bit reversal in tone A\n");
-            switch (s->received_event)
+        case V34_RX_STAGE_TONE_A:
+            /* Calling side */
+            /* A reversal is a single one after more than 20 steady bits, confirmed by 2
+               steady bits after it, so the start of an info frame (fill 1111), e.g. a
+               repeated INFO0, is not taken for one. As in half duplex, this test comes
+               before the persistence1 hold-off. */
+            if (bit == 0
+                &&
+                s->signal_present
+                &&
+                s->hdx_signal_bits >= 24
+                &&
+                (s->bitstream & 0xFFFFFF) == 0x000004)
             {
-            case V34_EVENT_REVERSAL_1:
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 2 in tone A\n");
-                s->tone_ab_hop_time = s->sample_time + time_offset;
-                s->received_event = V34_EVENT_REVERSAL_2;
-                l1_l2_analysis_init(s);
-                break;
-            case V34_EVENT_REVERSAL_2:
-            case V34_EVENT_L2_SEEN:
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 3 in tone A\n");
-                s->tone_ab_hop_time = s->sample_time + time_offset;
-                s->received_event = V34_EVENT_REVERSAL_3;
-                /* The next info message will be INFO1a */
-                s->target_bits = 70 - (4 + 8 + 4);
-                s->stage = V34_RX_STAGE_INFO1A;
-                break;
-            default:
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 1 in tone A\n");
-                s->tone_ab_hop_time = s->sample_time + time_offset;
-                s->received_event = V34_EVENT_REVERSAL_1;
+                V34_DEBUG_PRINTF("Rx bit reversal in tone A\n");
+                switch (s->received_event)
+                {
+                case V34_EVENT_REVERSAL_1:
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 2 in tone A\n");
+                    s->tone_ab_hop_time = s->sample_time + time_offset;
+                    s->received_event = V34_EVENT_REVERSAL_2;
+                    l1_l2_analysis_init(s);
+                    break;
+                case V34_EVENT_REVERSAL_2:
+                case V34_EVENT_L2_SEEN:
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 3 in tone A\n");
+                    s->tone_ab_hop_time = s->sample_time + time_offset;
+                    s->received_event = V34_EVENT_REVERSAL_3;
+                    /* The next info message will be INFO1a */
+                    s->target_bits = 70 - (4 + 8 + 4);
+                    s->stage = V34_RX_STAGE_INFO1A;
+                    break;
+                default:
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 1 in tone A\n");
+                    s->tone_ab_hop_time = s->sample_time + time_offset;
+                    s->received_event = V34_EVENT_REVERSAL_1;
+                    break;
+                }
+                /*endswitch*/
+                s->persistence1 = 2;
+                s->persistence2 = 0;
                 break;
             }
-            /*endswitch*/
-            s->persistence1 = 2;
+            /*endif*/
+            if (++s->persistence1 < 10)
+                break;
+            /*endif*/
+            if (bit == 0)
+            {
+                if (++s->persistence2 == 20)
+                {
+                    //s->received_event = V34_EVENT_TONE_SEEN;
+                }
+                /*endif*/
+                break;
+            }
+            /*endif*/
+            s->persistence2 = 0;
+            break;
+        case V34_RX_STAGE_TONE_B:
+            /* Answering side */
+            /* A reversal is a single one after more than 20 steady bits, confirmed by 2
+               steady bits after it, so the start of an info frame (fill 1111), e.g. a
+               repeated INFO0, is not taken for one. As in half duplex, this test comes
+               before the persistence1 hold-off. */
+            if (bit == 0
+                &&
+                s->signal_present
+                &&
+                s->hdx_signal_bits >= 24
+                &&
+                (s->bitstream & 0xFFFFFF) == 0x000004)
+            {
+                V34_DEBUG_PRINTF("Rx bit reversal in tone B\n");
+                switch (s->received_event)
+                {
+                case V34_EVENT_REVERSAL_2:
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 3 in tone B\n");
+                    s->tone_ab_hop_time = s->sample_time + time_offset;
+                    s->received_event = V34_EVENT_REVERSAL_3;
+                    break;
+                case V34_EVENT_REVERSAL_1:
+                    /* TODO: Need to avoid getting here falsely, just because the tone has resumed */
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 2 in tone B\n");
+                    s->tone_ab_hop_time = s->sample_time + time_offset;
+                    s->received_event = V34_EVENT_REVERSAL_2;
+                    /* The next info message will be INFO1c */
+                    s->target_bits = 109 - (4 + 8 + 4);
+                    l1_l2_analysis_init(s);
+                    break;
+                default:
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 1 in tone B\n");
+                    s->tone_ab_hop_time = s->sample_time + time_offset;
+                    s->received_event = V34_EVENT_REVERSAL_1;
+                    break;
+                }
+                /*endswitch*/
+                s->persistence1 = 2;
+                s->persistence2 = 0;
+                break;
+            }
+            /*endif*/
+            if (++s->persistence1 < 10)
+                break;
+            /*endif*/
+            if (bit == 0)
+            {
+                if (++s->persistence2 == 20)
+                {
+                    //s->received_event = V34_EVENT_TONE_SEEN;
+                }
+                /*endif*/
+                break;
+            }
+            /*endif*/
             s->persistence2 = 0;
             break;
         }
-        /*endif*/
-        if (++s->persistence1 < 10)
-            break;
-        /*endif*/
-        if (bit == 0)
-        {
-            if (++s->persistence2 == 20)
-            {
-                //s->received_event = V34_EVENT_TONE_SEEN;
-            }
-            /*endif*/
-            break;
-        }
-        /*endif*/
-        s->persistence2 = 0;
-        break;
-    case V34_RX_STAGE_TONE_B:
-        /* Answering side */
-        /* A reversal is a single one after more than 20 steady bits, confirmed by 2
-           steady bits after it, so the start of an info frame (fill 1111), e.g. a
-           repeated INFO0, is not taken for one. As in half duplex, this test comes
-           before the persistence1 hold-off. */
-        if (bit == 0
-            &&
-            s->signal_present
-            &&
-            s->hdx_signal_bits >= 24
-            &&
-            (s->bitstream & 0xFFFFFF) == 0x000004)
-        {
-            V34_DEBUG_PRINTF("Rx bit reversal in tone B\n");
-            switch (s->received_event)
-            {
-            case V34_EVENT_REVERSAL_2:
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 3 in tone B\n");
-                s->tone_ab_hop_time = s->sample_time + time_offset;
-                s->received_event = V34_EVENT_REVERSAL_3;
-                break;
-            case V34_EVENT_REVERSAL_1:
-                /* TODO: Need to avoid getting here falsely, just because the tone has resumed */
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 2 in tone B\n");
-                s->tone_ab_hop_time = s->sample_time + time_offset;
-                s->received_event = V34_EVENT_REVERSAL_2;
-                /* The next info message will be INFO1c */
-                s->target_bits = 109 - (4 + 8 + 4);
-                l1_l2_analysis_init(s);
-                break;
-            default:
-                span_log(s->logging, SPAN_LOG_FLOW, "Rx - reversal 1 in tone B\n");
-                s->tone_ab_hop_time = s->sample_time + time_offset;
-                s->received_event = V34_EVENT_REVERSAL_1;
-                break;
-            }
-            /*endswitch*/
-            s->persistence1 = 2;
-            s->persistence2 = 0;
-            break;
-        }
-        /*endif*/
-        if (++s->persistence1 < 10)
-            break;
-        /*endif*/
-        if (bit == 0)
-        {
-            if (++s->persistence2 == 20)
-            {
-                //s->received_event = V34_EVENT_TONE_SEEN;
-            }
-            /*endif*/
-            break;
-        }
-        /*endif*/
-        s->persistence2 = 0;
-        break;
-    }
-    /*endswitch*/
+        /*endswitch*/
     }
     /*endif*/
     /* Search for INFO0, INFOh, INFO1a or INFO1c messages. */
@@ -1824,6 +1825,14 @@ static void put_info_bit(v34_rx_state_t *s, int bit, int time_offset)
                     break;
                 case V34_RX_STAGE_INFO1A:
                     process_rx_info1a(s, &s->info1a, s->info_buf);
+                    if (s->info1a.baud_rate_a_to_c > 5)
+                    {
+                        /* 6 and 7 are reserved symbol rate codes */
+                        span_log(s->logging, SPAN_LOG_FLOW, "Rx - INFO1a with a reserved symbol rate code %d\n", s->info1a.baud_rate_a_to_c);
+                        s->received_event = V34_EVENT_INFO1_BAD;
+                        break;
+                    }
+                    /*endif*/
                     s->received_event = V34_EVENT_INFO1_OK;
                     /* Phase 3 starts with the answer modem sending S, at the symbol rate and carrier
                        it has just chosen for the answer to call direction (V.34/11.3.1.1.1) */
@@ -1945,7 +1954,6 @@ span_log(s->logging, SPAN_LOG_FLOW, "Signal up\n");
         zz.re = sample.re*z.re - sample.im*z.im;
         zz.im = -sample.re*z.im - sample.im*z.re;
         angle = arctan2(zz.im, zz.re);
-        V34_DEBUG_PRINTF("XXX%d, %7d, %f, %f, 0x%08X, %d\n", s->calling_party, amp[i], zz.re, zz.im, angle, angle);
         /* The difference of two DDS phases, taken in uint32_t so it wraps, then read as
            signed. abs() of it was an int conversion plus abs(INT_MIN) at 180 degrees. */
         ang = (int32_t) (angle - s->last_angles[1]);
@@ -2716,6 +2724,14 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
         y2 = s->cc_rot;
         s->cc_rot.re = y2.re*cosf(ph) + y2.im*sinf(ph);
         s->cc_rot.im = y2.im*cosf(ph) - y2.re*sinf(ph);
+        /* Keep it a pure rotation, or rounding slowly scales the points */
+        ph = sqrtf(s->cc_rot.re*s->cc_rot.re + s->cc_rot.im*s->cc_rot.im);
+        if (ph > 0.0f)
+        {
+            s->cc_rot.re /= ph;
+            s->cc_rot.im /= ph;
+        }
+        /*endif*/
     }
     /* Nearest point of the 4 point constellation, at unit magnitude */
     target.re = (y.re >= 0.0f)  ?  0.7071068f  :  -0.7071068f;
@@ -2837,6 +2853,8 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
                 s->cc_quiet_count = 0;
             }
             /*endif*/
+            break;
+        default:
             break;
         }
         /*endswitch*/
@@ -3180,6 +3198,8 @@ void v34_rx_cc_resync(v34_rx_state_t *s)
     s->cc_mode = V34_CC_RX_WAIT_SH;
     s->cc_hunt = false;
     s->cc_wait_symbols = 0;
+    s->cc_err_acc = 0.0f;
+    s->cc_err_n = 0;
     s->cc_half_ac_count[0] = 0;
     s->cc_half_ac_count[1] = 0;
     memset(s->cc_half_hist, 0xFF, sizeof(s->cc_half_hist));
@@ -3233,6 +3253,8 @@ void v34_rx_cc_start(v34_rx_state_t *s)
        control channel carrier */
     span_log(s->logging, SPAN_LOG_FLOW, "Rx - control channel receiver started\n");
     s->current_demodulator = V34_MODULATION_CC;
+    s->cc_err_acc = 0.0f;
+    s->cc_err_n = 0;
     s->carrier_phase = 0;
     s->agc_scaling = 0.0017f/V34_RX_PULSESHAPER_GAIN;
     for (i = 0;  i < V34_RX_FILTER_STEPS;  i++)
@@ -3298,7 +3320,6 @@ static int cc_rx(v34_rx_state_t *s, const int16_t amp[], int len)
     float v;
 
     step = 6;
-V34_DEBUG_PRINTF("XYX0 %d\n", len);
     for (i = 0;  i < len;  i++)
     {
         s->rrc_filter[s->rrc_filter_step] = amp[i];
@@ -3398,7 +3419,6 @@ V34_DEBUG_PRINTF("XYX0 %d\n", len);
 
             //angle = arctan2(zz.im, zz.re);
             //printf("XYX1 %10.5f %10.5f\n", atan2(zz.re, zz.im), sqrt(zz.re*zz.re + zz.im*zz.im));
-            V34_DEBUG_PRINTF("XYX2 %10.5f %10.5f\n", zz.re, zz.im);
         }
         /*endif*/
 #if defined(SPANDSP_USE_FIXED_POINT)
@@ -4358,7 +4378,7 @@ static void pri_s_search(v34_rx_state_t *s, int half, const complexf_t *z)
         /*endif*/
         s->pri_s_metric[half] += (inst - s->pri_s_metric[half])*0.1f;
         /* Before the equalizer has trained, line distortion holds the metric for a
-           clean S below 1. On a band limited line at 3200 baud (v34_tests -m 3) it sat at
+           clean S below 1. On a band limited line at 3200 baud (line model 3) it sat at
            0.77 all through S, so 0.8 never saw it. The other half symbol and the tones
            before S read near 0 or below, and 32 symbols in a row are still needed. */
         if (s->signal_present  &&  s->pri_s_metric[half] > 0.65f)
@@ -4511,8 +4531,10 @@ static void pri_pp_train(v34_rx_state_t *s)
     /*endfor*/
     if (best_e2 >= 1.0e30f)
     {
-        /* No solution, so leave the equalizer as it is and let TRN train it */
+        /* No solution, so leave the equalizer as it is and let TRN train it. Assume
+           the alignment we already have, not one left from an earlier page. */
         span_log(s->logging, SPAN_LOG_FLOW, "Rx - PP least squares equalizer failed\n");
+        s->pri_pp_align = 0;
         return;
     }
     /*endif*/
@@ -4961,7 +4983,8 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
                 span_log(s->logging, SPAN_LOG_FLOW, "Rx - no primary channel data after 8s (%s)\n", pri_stage_to_str(s->pri_stage));
                 pri_set_stage(s, V34_PRI_RX_IDLE);
                 v34_rx_cc_resync(s);
-                return 0;
+                /* The rest of the block goes to the control channel receiver */
+                return i + 1;
             }
             /*endif*/
         }
@@ -5057,7 +5080,7 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
                     {
                         /* V.34/12.5.3.2 and 12.6.2.1: back to the control channel */
                         v34_rx_cc_resync(s);
-                        return 0;
+                        return i + 1;
                     }
                     /*endif*/
                 }
@@ -5140,6 +5163,13 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
             zz.im = -sample.re*z.im - sample.im*z.re;
             s->pri_put_step += s->pri_half_baud_step;
             process_primary_half_baud(s, &zz);
+            if (s->current_demodulator != V34_MODULATION_V34)
+            {
+                /* The primary channel has ended. The rest of the block goes to whichever
+                   receiver takes over. */
+                return i + 1;
+            }
+            /*endif*/
         }
         /*endif*/
         dds_advancef(&s->carrier_phase, s->v34_carrier_phase_rate);

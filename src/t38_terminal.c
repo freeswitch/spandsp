@@ -335,8 +335,15 @@ static int process_rx_indicator(t38_core_state_t *t, void *user_data, int indica
     case T38_IND_CED:
         front_end_status(s, T30_FRONT_END_CED_PRESENT);
         break;
-    case T38_IND_V34_CNTL_CHANNEL_1200:
     case T38_IND_V21_PREAMBLE:
+        /* The far end went on with V.21 rather than V.8. V.34 is not going to happen. */
+        if (fe->v34_state == T38_V34_CM_SENT  ||  fe->v34_state == T38_V34_ANSAM_SENT)
+            t38_v34_fallback(s, "V.21 from the far end");
+        /*endif*/
+        fe->timeout_rx_samples = fe->samples + milliseconds_to_samples(MID_RX_TIMEOUT);
+        front_end_status(s, T30_FRONT_END_SIGNAL_PRESENT);
+        break;
+    case T38_IND_V34_CNTL_CHANNEL_1200:
         fe->timeout_rx_samples = fe->samples + milliseconds_to_samples(MID_RX_TIMEOUT);
         front_end_status(s, T30_FRONT_END_SIGNAL_PRESENT);
         break;
@@ -489,6 +496,8 @@ static int process_rx_data(t38_core_state_t *t, void *user_data, int data_type, 
             /*endif*/
             if (buf[0] == 'A')
             {
+                /* Tell the answerer our primary channel rate, as it told us in its reply to CM */
+                t38_v34_send_rate(s);
                 /* We are calling, so we are the source if we have something to send */
                 t38_v34_start(s, s->t30.tx_file[0] != '\0');
             }
@@ -1634,13 +1643,14 @@ static void t38_v34_fallback(t38_terminal_state_t *s, const char *why)
 
 SPAN_DECLARE(void) t38_terminal_set_v34_rate(t38_terminal_state_t *s, int bit_rate)
 {
+    /* V.34 primary channel rates are multiples of 2400bps */
     if (bit_rate >= 2400  &&  bit_rate <= 33600)
-        s->t38_fe.v34_rate = bit_rate;
+        s->t38_fe.v34_rate = bit_rate - bit_rate%2400;
     /*endif*/
 }
 /*- End of function --------------------------------------------------------*/
 
-SPAN_DECLARE(int) t38_terminal_get_v34_stats(t38_terminal_state_t *s, int *pri_packets_tx, int *pri_packets_rx, int *far_rate)
+SPAN_DECLARE(bool) t38_terminal_get_v34_stats(t38_terminal_state_t *s, int *pri_packets_tx, int *pri_packets_rx, int *far_rate)
 {
     if (pri_packets_tx)
         *pri_packets_tx = s->t38_fe.v34_pri_packets_tx;

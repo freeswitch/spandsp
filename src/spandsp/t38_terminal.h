@@ -87,7 +87,7 @@ SPAN_DECLARE(void) t38_terminal_set_fill_bit_removal(t38_terminal_state_t *s, bo
     over T.38 version 3 (default 33600bps).
     \brief Set the V.34 primary channel rate.
     \param s The T.38 context.
-    \param bit_rate The rate, in bits/s. */
+    \param bit_rate The rate, in bits/s. It is rounded down to a multiple of 2400bps. */
 SPAN_DECLARE(void) t38_terminal_set_v34_rate(t38_terminal_state_t *s, int bit_rate);
 
 /*! Get V.34 over T.38 statistics.
@@ -97,7 +97,7 @@ SPAN_DECLARE(void) t38_terminal_set_v34_rate(t38_terminal_state_t *s, int bit_ra
     \param pri_packets_rx The number of primary channel data packets received.
     \param far_rate The far end's primary channel rate, from v34-pri-rate, or 0.
     \return True if V.34 half-duplex is in use. */
-SPAN_DECLARE(int) t38_terminal_get_v34_stats(t38_terminal_state_t *s, int *pri_packets_tx, int *pri_packets_rx, int *far_rate);
+SPAN_DECLARE(bool) t38_terminal_get_v34_stats(t38_terminal_state_t *s, int *pri_packets_tx, int *pri_packets_rx, int *far_rate);
 
 /*! Get a pointer to the T.30 engine associated with a termination mode T.38 context.
     \brief Get a pointer to the T.30 engine associated with a T.38 context.

@@ -179,7 +179,7 @@ enum v34_tx_stages_e
     V34_TX_STAGE_HDX_CC_TURN_OFF,
     /*! \brief 35ms of scrambled ones, to end the primary channel (V.34/12.5.3.1) */
     V34_TX_STAGE_HDX_PRI_TURN_OFF,
-    /* Half-duplex control channel retrain (V.34/12.8): sending AC */
+    /*! \brief Half-duplex control channel retrain (V.34/12.8): sending AC */
     V34_TX_STAGE_HDX_AC
 };
 
@@ -400,6 +400,9 @@ typedef struct
     /*! \brief Half-duplex phase 2: INFO0 frames sent again, because one end did not
                receive the other's INFO0 (V.34/12.2.1.3.1, 12.2.1.4.1, 12.2.2.3.1, 12.2.2.4.1) */
     int hdx_info0_repeats;
+    /*! \brief Half-duplex phase 2: times the source has waited 2s for INFOh and looked
+               for the recipient's tone again (V.34/12.2.1.3.4, 12.2.2.4.4) */
+    int hdx_infoh_waits;
     /*! \brief Half-duplex: times phase 3 has been started again, because the recipient
                sent its tone instead of PPh (V.34/12.3.3) */
     int hdx_p3_retries;

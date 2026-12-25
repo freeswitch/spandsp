@@ -448,7 +448,7 @@ static void v34_start(fax_state_t *s, bool source)
     int baud_rate;
     int bit_rate;
 
-    /* The highest rates, unless told otherwise for testing */
+    /* Offer the highest rates. The MPh exchange settles the rate actually used. */
     baud_rate = 3429;
     bit_rate = 33600;
     span_log(&s->logging, SPAN_LOG_FLOW, "Starting V.34 half-duplex as the %s, up to %d baud, %dbps\n", (source)  ?  "source"  :  "recipient", baud_rate, bit_rate);
@@ -870,6 +870,11 @@ SPAN_DECLARE(int) fax_tx(fax_state_t *s, int16_t *amp, int max_len)
             len = max_len;
         }
         /*endif*/
+#if defined(LOG_FAX_AUDIO)
+        if (s->modems.audio_tx_log >= 0)
+            write(s->modems.audio_tx_log, amp, len*sizeof(int16_t));
+        /*endif*/
+#endif
         return len;
     }
     /*endif*/
@@ -1190,6 +1195,9 @@ SPAN_DECLARE(void) fax_set_v8_cm_on_answer_tone(fax_state_t *s, bool on)
 {
 #if defined(SPANDSP_SUPPORT_V34)
     s->v8_cm_on_ans = on;
+#else
+    (void) s;
+    (void) on;
 #endif
 }
 /*- End of function --------------------------------------------------------*/
@@ -1198,6 +1206,9 @@ SPAN_DECLARE(void) fax_set_v8_ci_on_dis(fax_state_t *s, bool on)
 {
 #if defined(SPANDSP_SUPPORT_V34)
     s->v8_ci_on_dis = on;
+#else
+    (void) s;
+    (void) on;
 #endif
 }
 /*- End of function --------------------------------------------------------*/
@@ -1326,6 +1337,8 @@ SPAN_DECLARE(bool) fax_get_v34_rates(fax_state_t *s, int *data_rate, int *contro
         /*endif*/
     }
     /*endif*/
+#else
+    (void) s;
 #endif
     if (data_rate)
         *data_rate = data;
