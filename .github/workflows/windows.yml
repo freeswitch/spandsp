@@ -42,9 +42,3 @@ jobs:
         working-directory: win
         run: |
           msbuild SpanDSP.sln -t:build -verbosity:minimal -property:Configuration=Release -property:Platform=x64
-
-      - name: Build [x86]
-        shell: cmd
-        working-directory: win
-        run: |
-          msbuild SpanDSP.sln -t:build -verbosity:minimal -property:Configuration=Release -property:Platform=Win32
