@@ -1640,6 +1640,9 @@ static int header_row_read_handler(void *user_data, uint8_t buf[], size_t len)
     t4_tx_state_t *s;
 
     s = (t4_tx_state_t *) user_data;
+    /* faxfont.h glyphs are drawn for R8 standard (2:1 pixel aspect, 16 px per char), so scale
+       horizontally relative to 200 dpi. make_header() builds a fixed ~101 char line, which must
+       fit 1728 px at 200 dpi. Wider paper at the same resolution just has more pixels. */
     switch (s->metadata.resolution_code)
     {
     default:
@@ -1649,59 +1652,47 @@ static int header_row_read_handler(void *user_data, uint8_t buf[], size_t len)
         break;
     case T4_RESOLUTION_R8_STANDARD:
     case T4_RESOLUTION_200_100:
-        x_repeats = 2;
+        x_repeats = 1;
         y_repeats = 1;
         break;
     case T4_RESOLUTION_R8_FINE:
     case T4_RESOLUTION_200_200:
-        x_repeats = 2;
+        x_repeats = 1;
         y_repeats = 2;
         break;
     case T4_RESOLUTION_300_300:
-        x_repeats = 3;
+        x_repeats = 1;
         y_repeats = 3;
         break;
     case T4_RESOLUTION_R8_SUPERFINE:
     case T4_RESOLUTION_200_400:
-        x_repeats = 2;
+        x_repeats = 1;
         y_repeats = 4;
         break;
     case T4_RESOLUTION_R16_SUPERFINE:
     case T4_RESOLUTION_400_400:
-        x_repeats = 4;
+        x_repeats = 2;
         y_repeats = 4;
         break;
     case T4_RESOLUTION_400_800:
-        x_repeats = 4;
+        x_repeats = 2;
         y_repeats = 8;
         break;
     case T4_RESOLUTION_300_600:
-        x_repeats = 3;
+        x_repeats = 1;
         y_repeats = 6;
         break;
     case T4_RESOLUTION_600_600:
-        x_repeats = 6;
+        x_repeats = 3;
         y_repeats = 6;
         break;
     case T4_RESOLUTION_600_1200:
-        x_repeats = 6;
+        x_repeats = 3;
         y_repeats = 12;
         break;
     case T4_RESOLUTION_1200_1200:
-        x_repeats = 12;
+        x_repeats = 6;
         y_repeats = 12;
-        break;
-    }
-    /*endswitch*/
-    switch (s->metadata.width_code)
-    {
-    case T4_SUPPORT_WIDTH_215MM:
-        break;
-    case T4_SUPPORT_WIDTH_255MM:
-        x_repeats *= 2;
-        break;
-    case T4_SUPPORT_WIDTH_303MM:
-        x_repeats *= 3;
         break;
     }
     /*endswitch*/
