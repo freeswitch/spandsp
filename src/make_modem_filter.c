@@ -417,7 +417,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 10;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 1600.0;
         baud_rate = 2400.0;
@@ -430,7 +430,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 10;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 1800.0;
         baud_rate = 2400.0;
@@ -443,7 +443,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 35;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 1646.0;
         baud_rate = 2400.0*8.0/7.0;
@@ -456,7 +456,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 35;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 1829.0;
         baud_rate = 2400.0*8.0/7.0;
@@ -469,7 +469,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 20;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 1680.0;
         baud_rate = 2400.0*7.0/6.0;
@@ -482,7 +482,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 20;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 1867.0;
         baud_rate = 2400.0*7.0/6.0;
@@ -495,7 +495,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 8;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 1800.0;
         baud_rate = 2400.0*5.0/4.0;
@@ -508,7 +508,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 8;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 2000.0;
         baud_rate = 2400.0*5.0/4.0;
@@ -521,7 +521,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 5;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 1829.0;
         baud_rate = 2400.0*4.0/3.0;
@@ -534,7 +534,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 5;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         carrier = 1920.0;
         baud_rate = 2400.0*4.0/3.0;
@@ -548,7 +548,7 @@ int main(int argc, char **argv)
         rx_coeffs_per_filter = 27;
         rx_excess_bandwidth = 0.25;
         tx_coeff_sets = 7;
-        tx_coeffs_per_filter = 9;
+        tx_coeffs_per_filter = 31;
         tx_excess_bandwidth = 0.12;
         //carrier = 1959.0;
         carrier = 1959.0;

@@ -131,6 +131,93 @@ typedef struct
     int out;
 } t38_gateway_hdlc_state_t;
 
+#if defined(SPANDSP_SUPPORT_V34)
+/*!
+    T.38 gateway V.8 and V.34 half-duplex relay state (T.38 version 3, T.30 Annex F).
+*/
+typedef struct
+{
+    /*! \brief Where the relay is: unchecked, off, watching for ANSam, V.8, or V.34 */
+    int phase;
+    /*! \brief True if our audio side is the V.8 calling side */
+    bool calling;
+    /*! \brief True if our audio side sends the primary channel (the image) */
+    bool source;
+    /*! \brief V.8 on the audio side */
+    v8_state_t v8;
+    /*! \brief True once V.8 has nothing more to send */
+    bool v8_tx_done;
+    /*! \brief True once the v8-ansam indicator has gone to the T.38 side */
+    bool ansam_sent;
+    /*! \brief True while V.8 waits for the T.38 side's cm-message or jm-message */
+    bool v8_waiting;
+    /*! \brief The CM profile the T.38 side sent, or 0 */
+    int t38_cm_profile;
+    /*! \brief Samples until a V.8 wait gives up */
+    int v8_timer;
+    /*! \brief Samples left for the ANSam watch */
+    int watch_timer;
+    /*! \brief The primary channel rate the T.38 side announced, or 0 */
+    int t38_rate;
+    /*! \brief The primary channel rate we last announced to the T.38 side, or 0 */
+    int announced_rate;
+    /*! \brief The V.34 indicator we last sent to the T.38 side, or -1 */
+    int t38_tx_indicator;
+    /*! \brief True once the audio control channel has come up */
+    bool cc_up;
+    /*! \brief True once our audio control channel has started sending data */
+    bool tx_cc_started;
+    /*! \brief True while the audio primary channel is being received */
+    bool rx_pri;
+    /*! \brief The channel the audio HDLC receiver feeds (0 control, 1 primary) */
+    int rx_channel;
+    /*! \brief A run of ones on the received control channel */
+    int ones_run;
+    /*! \brief The HDLC transmitter for the audio V.34 modem */
+    hdlc_tx_state_t hdlc_tx;
+    /*! \brief The channel being sent on the audio side (0 control, 1 primary) */
+    int tx_channel;
+    /*! \brief The audio modem's transmit stage last seen */
+    int last_tx_stage;
+    /*! \brief True while sending ones on the control channel, before the primary channel */
+    bool send_ones;
+    /*! \brief The number of those ones sent */
+    int ones_sent;
+    /*! \brief True once the far modem's control channel has stopped */
+    bool far_quiet;
+    /*! \brief True while the primary channel turns off */
+    bool hold_hdlc;
+    /*! \brief True once a recipient's control channel restart has been asked for */
+    bool cc_requested;
+    /*! \brief A channel change waiting for the end of a flag */
+    int pending;
+    /*! \brief The last bits sent, to find the end of a flag */
+    int last8;
+    /*! \brief The rate the audio V.34 modem started with */
+    int start_rate;
+    /*! \brief Samples sent to the audio side, as a clock */
+    int64_t samples;
+    /*! \brief The first frame of the last message from T.38 to the audio side */
+    uint8_t last_first[T38_MAX_HDLC_LEN];
+    /*! \brief Its length */
+    int last_first_len;
+    /*! \brief When it went */
+    int64_t last_first_time;
+    /*! \brief True while the rest of a repeated message is dropped */
+    bool dropping;
+    /*! \brief True once the audio side has sent a frame since */
+    bool answered;
+    /*! \brief When the audio side last sent a frame */
+    int64_t answer_time;
+    /*! \brief True while the frames of a message from T.38 go to the audio side */
+    bool in_group;
+    /*! \brief Repeated messages from T.38 dropped */
+    int repeats_dropped;
+    /*! \brief Frames relayed: [0] T.38 to audio, [1] audio to T.38; [x][0] control, [x][1] primary */
+    int frames[2][2];
+} t38_gateway_v34_state_t;
+#endif
+
 /*!
     T.38 gateway core descriptor.
 */
@@ -181,6 +268,10 @@ typedef struct
     t38_gateway_real_time_frame_handler_t real_time_frame_handler;
     /*! \brief An opaque pointer supplied in real time frame callbacks. */
     void *real_time_frame_user_data;
+#if defined(SPANDSP_SUPPORT_V34)
+    /*! V.8 and V.34 half-duplex relay */
+    t38_gateway_v34_state_t v34;
+#endif
 } t38_gateway_core_state_t;
 
 /*!

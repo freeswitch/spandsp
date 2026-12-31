@@ -76,6 +76,21 @@ struct modem_connect_tones_rx_state_s
     int32_t channel_level;
     /*! \brief The 15Hz AM power estimate */
     int32_t am_level;
+    /*! \brief A narrow resonator at 2100Hz, for finding the tone in heavy noise */
+    float nb_re;
+    float nb_im;
+    /*! \brief The resonator's output level, scaled to compare with channel_level */
+    float nb_level;
+    /*! \brief The resonator output's phase step, averaged, to measure the tone's frequency */
+    float nb_dre;
+    float nb_dim;
+    /*! \brief The in notch level, smoothed over about 64ms, to judge whether the line is
+               too noisy for the notch test */
+    float notch_slow;
+    /*! \brief The 15Hz AM filter state, and level, for the resonator's envelope */
+    float z15env_1;
+    float z15env_2;
+    float am_env_level;
     /*! \brief Sample counter for the small chunks of samples, after which a test is conducted. */
     int chunk_remainder;
     /*! \brief The code for the tone currently confirmed present in the audio. */
@@ -86,6 +101,16 @@ struct modem_connect_tones_rx_state_s
     int tone_cycle_duration;
     /*! \brief A count of the number of good cycles of tone reversal seen. */
     int good_cycles;
+    /*! \brief Samples of low energy seen while an answer tone is in progress */
+    int dropout;
+    /*! \brief True to report ANSam as soon as its 15Hz AM is seen, without waiting for phase reversals */
+    bool fast_ansam;
+    /*! \brief Samples of answer tone heard so far */
+    int tone_samples;
+    /*! \brief Samples since the answer tone test last passed */
+    int tone_off_samples;
+    /*! \brief Samples for which the 15Hz AM test has passed without a break */
+    int am_samples;
     /*! \brief The confirmed tone code. */
     int hit;
     /*! \brief A V.21 FSK modem context used when searching for FAX preamble. */

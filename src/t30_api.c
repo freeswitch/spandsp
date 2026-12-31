@@ -777,6 +777,20 @@ SPAN_DECLARE(void) t30_set_tx_file(t30_state_t *s, const char *file, int start_p
 }
 /*- End of function --------------------------------------------------------*/
 
+SPAN_DECLARE(void) t30_set_v34_mode(t30_state_t *s, bool v34_mode)
+{
+    span_log(&s->logging, SPAN_LOG_FLOW, "V.34 half-duplex (T.30 Annex F) mode %s\n", (v34_mode)  ?  "on"  :  "off");
+    s->v34_mode = v34_mode;
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(void) t30_set_v8_offered(t30_state_t *s, bool offered)
+{
+    s->v8_not_offered = !offered;
+    t30_build_dis_or_dtc(s);
+}
+/*- End of function --------------------------------------------------------*/
+
 SPAN_DECLARE(void) t30_set_iaf_mode(t30_state_t *s, int iaf)
 {
     s->iaf = iaf;

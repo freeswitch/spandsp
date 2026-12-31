@@ -72,6 +72,10 @@ struct v8_state_s
     int cm_jm_len;
     bool got_ci;
     bool got_cm_jm;
+    /*! \brief True for fast ANSam detection and the minimum Te of 0.5s (calling side) */
+    bool fast_answer_tone;
+    /*! \brief True to send CM on plain ANS too (calling side, V.34 first, outside V.8) */
+    bool cm_on_answer_tone;
     bool got_cj;
     int zero_byte_count;
     /*! \brief Error and flow logging control */

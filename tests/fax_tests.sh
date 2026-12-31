@@ -39,6 +39,42 @@ run_fax_test()
     echo tested ${FILE}
 }
 
+run_v34_fax_test()
+{
+    rm -f fax_tests.tif
+    echo ./fax_tests ${OPTS} -i ${FILE}
+    ./fax_tests ${OPTS} -i ${FILE} >xyzzy 2>xyzzy2
+    RETVAL=$?
+    if [ $RETVAL != 0 ]
+    then
+        echo fax_tests processing failed!
+        exit $RETVAL
+    fi
+    # Check the call did not fall back to V.17, V.29 or V.27ter
+    grep -q "V.34 used yes\|T.38 terminal V.34 yes" xyzzy
+    RETVAL=$?
+    if [ $RETVAL != 0 ]
+    then
+        echo fax_tests did not use V.34!
+        exit 1
+    fi
+    # Each T.38 terminal must have had the other's v34-pri-rate
+    if grep -q "T.38 terminal V.34 yes.*far rate 0$" xyzzy
+    then
+        echo fax_tests T.38 terminal did not get the far end V.34 rate!
+        exit 1
+    fi
+    ${TIFFCMP} -t ${FILE} fax_tests.tif >/dev/null
+    RETVAL=$?
+    if [ $RETVAL != 0 ]
+    then
+        echo fax_tests image compare failed!
+        exit $RETVAL
+    fi
+    rm -f fax_tests.tif
+    echo tested ${FILE}
+}
+
 run_fax_squash_test()
 {
     # Test with lengthwise squashing of a bilevel image
@@ -395,6 +431,24 @@ do
     SQ=4
     run_fax_squash_test
 done
+
+# V.34 half-duplex tests, with ECM. v34_tests is only built with --enable-v34.
+if [ -x ./v34_tests ]
+then
+    for OPTS in "-p FAX-FAX -e -m 15" "-p T38-T38 -e -m 15 -v 3" "-p FAX-T38gateway-T38gateway-FAX -e -m 15 -v 3" "-p T38-T38gateway-FAX -e -m 15 -v 3" "-p FAX-T38gateway-T38 -e -m 15 -v 3"
+    do
+        FILE="${ITUTESTS_DIR}/itutests.tif"
+        run_v34_fax_test
+
+        FILE="${ITUTESTS_DIR}/striped.tif"
+        run_v34_fax_test
+
+        FILE="${ITUTESTS_DIR}/mixed_size_pages.tif"
+        run_v34_fax_test
+    done
+else
+    echo V.34 fax tests not enabled
+fi
 
 echo
 echo All fax tests successfully completed
