@@ -1867,6 +1867,17 @@ int main(int argc, char *argv[])
                 /*endif*/
 
                 chain[i].path.audio_out_buf->len = fax_tx(chain[i].node.fax_state, chain[i].path.audio_out_buf->amp, SAMPLES_PER_CHUNK);
+                {
+                    char mute_name[32];
+                    const char *mute_ms;
+
+                    /* FAX_TESTS_MUTE_MS_n: chain position n sends silence for its first n ms,
+                       so the far end hears it late (a late CM, CNG or CI) */
+                    snprintf(mute_name, sizeof(mute_name), "FAX_TESTS_MUTE_MS_%d", i);
+                    if ((mute_ms = getenv(mute_name))  &&  when*1000.0 < atof(mute_ms))
+                        vec_zeroi16(chain[i].path.audio_out_buf->amp, chain[i].path.audio_out_buf->len);
+                    /*endif*/
+                }
                 if (!use_transmit_on_idle)
                 {
                     /* The receive side always expects a full block of samples, but the
