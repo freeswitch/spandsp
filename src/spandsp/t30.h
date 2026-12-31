@@ -206,6 +206,12 @@ typedef int (*t30_document_handler_t)(void *user_data, int status);
     \param short_train True if the short training sequence should be used (where one exists).
     \param use_hdlc False for bit stream, true for HDLC framing.
 */
+/*! A handler T.30 asks, in V.34 mode, before it answers a PPS: bad_frames of the block's
+    frames are still missing or bad (0 when the block is complete, and MCF follows).
+    Return 0 to answer as usual (PPR or MCF), or 1 to answer with DCN and end the call,
+    because the primary channel cannot carry the page even at its lowest rate. */
+typedef int (*t30_v34_pps_handler_t)(void *user_data, int bad_frames, int frames);
+
 typedef void (*t30_set_handler_t)(void *user_data, int type, int bit_rate, int short_train, int use_hdlc);
 
 /*!

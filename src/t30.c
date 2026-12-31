@@ -3432,6 +3432,38 @@ static void assess_copy_quality(t30_state_t *s, uint8_t fcf)
 
 static int send_response_to_pps(t30_state_t *s)
 {
+    if (s->v34_mode  &&  s->v34_pps_handler)
+    {
+        int bad;
+        int i;
+
+        bad = 0;
+        if (!s->rx_ecm_block_ok)
+        {
+            for (i = 0;  i < s->ecm_frames  &&  i < 256;  i++)
+            {
+                if ((s->ecm_frame_map[3 + (i >> 3)] & (1 << (i & 7))))
+                    bad++;
+                /*endif*/
+            }
+            /*endfor*/
+            if (bad == 0)
+                bad = 1;
+            /*endif*/
+        }
+        /*endif*/
+        if (s->v34_pps_handler(s->v34_pps_user_data, bad, s->ecm_frames) == 1)
+        {
+            /* T.30 F.3.4, note 1: DCN rather than more PPRs, as the page cannot get
+               through at the lowest V.34 rate. The caller can try again (with V.17). */
+            span_log(&s->logging, SPAN_LOG_FLOW, "V.34: the page cannot get through at the lowest rate. Sending DCN\n");
+            t30_set_status(s, T30_ERR_RETRYDCN);
+            send_dcn(s);
+            return false;
+        }
+        /*endif*/
+    }
+    /*endif*/
     queue_phase(s, T30_PHASE_D_TX);
     if (s->rx_ecm_block_ok)
     {
@@ -6416,9 +6448,9 @@ static void timer_t2_expired(t30_state_t *s)
         /* With V.34 (T.30 Annex F) there is no going back to phase B here. Whether or
            not the primary channel was received, the source follows it with a command on
            the control channel, and the modem goes back there by itself to hear it. A
-           256 frame ECM block at 4800bps takes nearly 2 minutes, so allow that long
-           without a new frame, but not for ever. */
-        if (s->v34_mode  &&  ++s->v34_t2_restarts <= 20)
+           256 frame ECM block at 7200bps (the lowest rate asked for) takes about 75s, so
+           allow 90s without a new frame, but not for ever. */
+        if (s->v34_mode  &&  ++s->v34_t2_restarts <= 15)
         {
             span_log(&s->logging, SPAN_LOG_FLOW, "V.34: still waiting for the page or the command after it (%d)\n", s->v34_t2_restarts);
             timer_t2_start(s);
@@ -7733,6 +7765,24 @@ SPAN_DECLARE(void) t30_local_interrupt_request(t30_state_t *s, int state)
 SPAN_DECLARE(void) t30_remote_interrupts_allowed(t30_state_t *s, int state)
 {
     s->remote_interrupts_allowed = state;
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(void) t30_set_v34_pps_handler(t30_state_t *s, t30_v34_pps_handler_t handler, void *user_data)
+{
+    s->v34_pps_handler = handler;
+    s->v34_pps_user_data = user_data;
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(void) t30_v34_abandon(t30_state_t *s, int status)
+{
+    if (s->phase == T30_PHASE_CALL_FINISHED  ||  s->phase == T30_PHASE_IDLE)
+        return;
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "V.34: ending the call now\n");
+    t30_set_status(s, status);
+    terminate_call(s);
 }
 /*- End of function --------------------------------------------------------*/
 

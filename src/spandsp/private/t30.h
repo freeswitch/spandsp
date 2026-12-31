@@ -177,6 +177,9 @@ struct t30_state_s
     int v34_fcd_count;
     int v34_fcd_count_at_t2;
     int v34_t2_restarts;
+    /*! \brief Asked before answering a PPS in V.34 mode */
+    t30_v34_pps_handler_t v34_pps_handler;
+    void *v34_pps_user_data;
     /*! \brief The current state of the T.30 state machine. */
     int state;
     /*! \brief The step in sending a sequence of HDLC frames. */

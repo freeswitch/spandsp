@@ -470,6 +470,14 @@ SPAN_DECLARE(void) t30_set_v34_mode(t30_state_t *s, bool v34_mode);
     \param s The T.30 context. */
 SPAN_DECLARE(void) t30_v8_answer_again(t30_state_t *s);
 
+/*! Set the V.34 PPS handler. */
+SPAN_DECLARE(void) t30_set_v34_pps_handler(t30_state_t *s, t30_v34_pps_handler_t handler, void *user_data);
+
+/*! End the call at once with the given status, without any further signalling, as when
+    the V.34 control channel is lost and no DCN can reach the far end (T.30 F.3.4,
+    note 2, allows a disconnect without the usual turn-off). */
+SPAN_DECLARE(void) t30_v34_abandon(t30_state_t *s, int status);
+
 /*! Say whether DIS offers V.8 (bit 6) when V.34 half-duplex is among the supported modems.
     A T.38 terminal turns this off when the agreed T.38 version cannot carry V.8.
     \brief Say whether DIS offers V.8.

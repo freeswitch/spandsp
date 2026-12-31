@@ -377,6 +377,85 @@ static int v34_get_bit(void *user_data)
 }
 /*- End of function --------------------------------------------------------*/
 
+static int v34_pps_policy(void *user_data, int bad, int frames)
+{
+    fax_state_t *s;
+    v34_state_t *v;
+    int sent;
+    int rate;
+    int floor;
+    float lost;
+
+    /* T.30 is about to answer a PPS. Lower the primary channel rate on what the page
+       showed, and end the call with DCN if pages cannot get through at the floor. */
+    s = (fax_state_t *) user_data;
+    v = &s->modems.fast_modems.v34;
+    if (s->v34_phase != FAX_V34_ACTIVE  ||  s->v34_source)
+        return 0;
+    /*endif*/
+    if (bad <= 0)
+    {
+        /* MCF: the block is complete */
+        s->v34_prev_bad = -1;
+        s->v34_floor_fails = 0;
+        s->v34_floor_pprs = 0;
+        s->v34_b1_retry_used = false;
+        return 0;
+    }
+    /*endif*/
+    /* The part of the last burst that did not get through */
+    sent = (s->v34_prev_bad > 0)  ?  s->v34_prev_bad  :  frames;
+    if (sent < bad)
+        sent = bad;
+    /*endif*/
+    lost = (float) bad/(float) sent;
+    s->v34_prev_bad = bad;
+    rate = v->rx.hdx_rate_in_use;
+    floor = v34_hdx_rate_floor(v->rx.baud_rate);
+    span_log(&s->logging,
+             SPAN_LOG_FLOW,
+             "V.34 PPR: %d of %d frames lost (%.0f%% of the burst) at %dbps%s\n",
+             bad,
+             frames,
+             100.0f*lost,
+             2400*rate,
+             (v->rx.b1_failed)  ?  ", B1 failed"  :  "");
+    if (rate > 0  &&  rate <= floor)
+    {
+        s->v34_floor_pprs++;
+        if (lost >= 0.5f)
+            s->v34_floor_fails++;
+        /*endif*/
+        /* Two bursts mostly lost at the floor, or four tries at it without the block
+           completing: the line cannot carry V.34 here. End cleanly, so the sender
+           redials (and then gets V.17). */
+        if (s->v34_floor_fails >= 2  ||  s->v34_floor_pprs >= 4)
+        {
+            s->v34_end_reason = "primary_floor";
+            return 1;
+        }
+        /*endif*/
+        return 0;
+    }
+    /*endif*/
+    if (v->rx.b1_failed  &&  !s->v34_b1_retry_used)
+    {
+        /* The receiver did not lock on to this page. That says nothing about the rate,
+           so try the same rate once more. */
+        s->v34_b1_retry_used = true;
+        span_log(&s->logging, SPAN_LOG_FLOW, "V.34 PPR: B1 failed, so the same rate again\n");
+        return 0;
+    }
+    /*endif*/
+    if (lost >= 0.5f  ||  v->rx.b1_failed)
+        v34_hdx_rate_lower(v, 3, "PPR, most of the page lost");
+    else if (lost >= 0.1f)
+        v34_hdx_rate_lower(v, 1, "PPR, part of the page lost");
+    /*endif*/
+    return 0;
+}
+/*- End of function --------------------------------------------------------*/
+
 static void v34_put_bit(void *user_data, int bit)
 {
     fax_state_t *s;
@@ -415,6 +494,19 @@ static void v34_put_bit(void *user_data, int bit)
             {
                 /* The far end's control channel has gone quiet */
                 s->v34_far_quiet = true;
+            }
+            /*endif*/
+            break;
+        case SIG_STATUS_TRAINING_FAILED:
+            /* V.34 gave up on the line: the control channel could not be brought back, so
+               no DCN can reach the far end. End the call now rather than wait minutes for
+               T.30's timers. */
+            if (s->v34_phase == FAX_V34_ACTIVE)
+            {
+                s->v34_end_reason = "control_channel_lost";
+                hdlc_rx_put_bit(&s->modems.hdlc_rx, bit);
+                t30_v34_abandon(&s->t30, T30_ERR_RETRYDCN);
+                return;
             }
             /*endif*/
             break;
@@ -1271,6 +1363,11 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party)
     s->v34_phase = FAX_V34_V8_PENDING;
     s->v34_data_rate = 0;
     s->v34_control_rate = 0;
+    s->v34_prev_bad = -1;
+    s->v34_floor_fails = 0;
+    s->v34_floor_pprs = 0;
+    s->v34_b1_retry_used = false;
+    s->v34_end_reason = NULL;
     s->v8_tx_done = false;
     s->v8_ci_tried = false;
     s->v8_ci_listen = false;
@@ -1310,6 +1407,16 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party)
     }
 #endif
     return 0;
+}
+/*- End of function --------------------------------------------------------*/
+
+SPAN_DECLARE(const char *) fax_get_v34_end_reason(fax_state_t *s)
+{
+#if defined(SPANDSP_SUPPORT_V34)
+    return s->v34_end_reason;
+#else
+    return NULL;
+#endif
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -1414,6 +1521,9 @@ SPAN_DECLARE(fax_state_t *) fax_init(fax_state_t *s, bool calling_party)
     /* No V.92 sequence before CM. A FAX answerer does not expect one. */
     v8_parms.v92 = -1;
     v8_init(&s->v8, calling_party, &v8_parms, v8_handler, s);
+#if defined(SPANDSP_SUPPORT_V34)
+    t30_set_v34_pps_handler(&s->t30, v34_pps_policy, s);
+#endif
     fax_restart(s, calling_party);
     return s;
 }

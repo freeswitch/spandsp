@@ -387,6 +387,12 @@ typedef struct
     /*! \brief Symbols of AC sent in this retrain */
     int ac_symbols;
     int ac_periods;
+    /*! \brief Control channel symbols since our PPh ended (V.34/12.8.2) */
+    int since_pph;
+    /*! \brief MPh sent again since the control channel last came up properly */
+    int mph_again;
+    /*! \brief True when this control channel start sent MPh (not a resynchronisation) */
+    bool mph_sent;
     /*! \brief Zero symbols still to send to empty the pulse shaping filter before silence */
     int drain_count;
     /*! \brief Symbols of the current tone still to send, so the pulse shaping filter has
@@ -761,6 +767,12 @@ typedef struct
     bool b1_active;
     int b1_bits;
     int b1_errors;
+    /*! \brief True when the last B1 had too many bit errors (a failed resynchronisation) */
+    bool b1_failed;
+    /*! \brief A run of alternating bits after the far end's MPh: ALT again */
+    int alt_run;
+    /*! \brief Pages whose drift has gone into the clock offset */
+    int pri_timing_pages;
     /*! \brief Data mode statistics */
     int data_symbols;
     int data_bits;

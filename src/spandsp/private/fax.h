@@ -96,6 +96,16 @@ struct fax_state_s
     /*! \brief Answering side: V.8 fell back, DIS still has the V.8 bit, and V.8 listens
                for CI, which restarts it with ANSam (T.30 6.1.3 and 6.1.4) */
     bool v8_ci_listen;
+    /*! \brief V.34 graceful downgrade: frames missing after the last PPR of this block, or -1 */
+    int v34_prev_bad;
+    /*! \brief Bursts mostly lost at the lowest rate, in this block */
+    int v34_floor_fails;
+    /*! \brief PPRs at the lowest rate, in this block */
+    int v34_floor_pprs;
+    /*! \brief True once a failed B1 has had its retry at the same rate */
+    bool v34_b1_retry_used;
+    /*! \brief Why this end ended a V.34 call, or NULL */
+    const char *v34_end_reason;
     /*! \brief Answering side: what V.8 reported while listening for CI, acted on once
                it has returned */
     int v8_ci_event;

@@ -350,6 +350,15 @@ static void pph_baud_init_v(void *user_data);
 #define V34_HDX_MAX_RESTARTS        10
 /* V.34/12.6: 3s at 600 baud */
 #define V34_HDX_CC_TIMEOUT          (3*600)
+/* V.34/12.4.2.3, 12.6.1.4, 12.6.2.2 and 12.8.1: ALT before MPh or E is at least 16T and at
+   most 120T. Some FAX machines need more than 16T of our ALT to train on before E. Send
+   close to the most allowed, leaving room for the pulse shaping delay. */
+#define V34_HDX_ALT_SYMBOLS         112
+/* V.34/12.8.2: the initiator of a retrain sends AC until it hears our PPh. Allow it this
+   long (1s) after our PPh before deciding it missed the PPh and sending it again. */
+#define V34_HDX_PPH_AGAIN_SYMBOLS   600
+/* MPh sent again when the far end goes back to ALT after its MPh, per control channel start */
+#define V34_HDX_MAX_MPH_AGAIN       3
 
 /* Enough zero symbols to empty each pulse shaping filter */
 #define V34_TX_DRAIN_BAUDS          (V34_TX_FILTER_STEPS/2 + 1)
@@ -3387,6 +3396,7 @@ static void mp_or_mph_baud_init(v34_state_t *s)
     {
         prepare_mph(s);
         s->tx.txbits = mph_sequence_tx(&s->tx, &s->tx.mph);
+        s->tx.mph_sent = true;
         s->tx.stage = V34_TX_STAGE_HDX_MPH;
         s->tx.current_modulator = V34_MODULATION_CC;
     }
@@ -3541,25 +3551,44 @@ static void v34_tx_give_up(v34_state_t *s)
 }
 /*- End of function --------------------------------------------------------*/
 
-static void hdx_rate_step_down(v34_state_t *s)
+int v34_hdx_rate_floor(int baud_rate)
+{
+    /* The lowest primary channel rate code (2400N bit/s) this modem will ask for. The
+       lowest mappings (K = 0, 4800bit/s at 3200 and 3429 baud, and the like) fail with real
+       FAX machines (57 of 180 B1 bits wrong at -34dB MSE, on every try), and a line that
+       cannot carry 7200bit/s at these symbol rates is better served by V.17 on a new call. */
+    return (baud_rate == V34_BAUD_RATE_2400)  ?  2  :  3;
+}
+/*- End of function --------------------------------------------------------*/
+
+int v34_hdx_rate_lower(v34_state_t *s, int steps, const char *why)
 {
     int n;
+    int floor;
 
-    /* After a failure, the recipient asks for a lower data rate next time */
-    if (s->tx.half_duplex_source == V34_HALF_DUPLEX_SOURCE)
-        return;
-    /*endif*/
+    /* Primary channel evidence (B1, the data's MSE, or ECM frames lost) says the rate in
+       use is too high: the recipient asks for less at the next control channel start.
+       Control channel trouble alone never lowers the primary channel rate. Returns the
+       rate code now asked for. */
+    floor = v34_hdx_rate_floor(s->rx.baud_rate);
     n = (s->rx.hdx_rate_in_use > 0)  ?  s->rx.hdx_rate_in_use  :  s->rx.hdx_rate_limit;
     if (s->rx.hdx_rate_limit > 0  &&  s->rx.hdx_rate_limit < n)
         n = s->rx.hdx_rate_limit;
     /*endif*/
-    /* V.34 Table 7: 2400bit/s is only valid at 2400 baud */
-    if (n > ((s->rx.baud_rate == V34_BAUD_RATE_2400)  ?  1  :  2))
+    if (n <= 0)
+        return 0;
+    /*endif*/
+    n -= steps;
+    if (n < floor)
+        n = floor;
+    /*endif*/
+    if (s->rx.hdx_rate_limit <= 0  ||  n < s->rx.hdx_rate_limit)
     {
-        s->rx.hdx_rate_limit = n - 1;
-        span_log(&s->logging, SPAN_LOG_FLOW, "Tx - next data rate limit %dbps\n", 2400*s->rx.hdx_rate_limit);
+        s->rx.hdx_rate_limit = n;
+        span_log(&s->logging, SPAN_LOG_FLOW, "Rx - %s: next data rate limit %dbps\n", why, 2400*n);
     }
     /*endif*/
+    return s->rx.hdx_rate_limit;
 }
 /*- End of function --------------------------------------------------------*/
 
@@ -3576,7 +3605,8 @@ void v34_tx_cc_retrain(v34_state_t *s, const char *why)
     }
     /*endif*/
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - control channel retrain %d (%s)\n", s->tx.retrains, why);
-    hdx_rate_step_down(s);
+    /* A control channel retrain says nothing about the primary channel, so the data rate
+       stays as it is */
     v34_rx_cc_listen_for_pph(&s->rx);
     s->tx.silence_next = NULL;
     s->tx.tone_duration = 0;
@@ -3641,6 +3671,24 @@ void v34_tx_hdx_recipient_retry(v34_state_t *s, const char *why)
 }
 /*- End of function --------------------------------------------------------*/
 
+void v34_tx_cc_far_alt_after_mph(v34_state_t *s)
+{
+    /* We have the far end's MPh and have sent ours and E, but the far end has gone back
+       to ALT instead of sending E (V.34/12.4.1.3, 12.4.2.4). It did not get our MPh, and
+       waits for it, so send MPh again (E follows it, as the far end's MPh is known). */
+    if (s->tx.duplex  ||  s->tx.stage != V34_TX_STAGE_HDX_CC_DATA  ||  !s->tx.mph_sent)
+        return;
+    /*endif*/
+    if (++s->tx.mph_again > V34_HDX_MAX_MPH_AGAIN)
+        return;
+    /*endif*/
+    span_log(&s->logging, SPAN_LOG_FLOW, "Tx - the far end is back to ALT after its MPh, so MPh again (%d)\n", s->tx.mph_again);
+    s->tx.cc_data = false;
+    s->tx.current_get_bit = s->tx.get_bit;
+    mp_or_mph_baud_init(s);
+}
+/*- End of function --------------------------------------------------------*/
+
 void v34_tx_cc_ac_detected(v34_state_t *s)
 {
     /* V.34/12.8.2: respond to the far end's retrain, unless we are already doing so. A
@@ -3655,7 +3703,12 @@ void v34_tx_cc_ac_detected(v34_state_t *s)
         return;
     case V34_TX_STAGE_HDX_SECOND_ALT:
     case V34_TX_STAGE_HDX_MPH:
-        /* The initiator is still sending AC, so it missed our PPh. Send it again. */
+        /* The initiator is still sending AC. It needs time to hear our PPh and stop, so
+           only after a second of AC since our PPh ended does it look like it missed the
+           PPh. Then send it again. */
+        if (s->tx.since_pph < V34_HDX_PPH_AGAIN_SYMBOLS)
+            return;
+        /*endif*/
         {
             int watchdog;
 
@@ -3677,7 +3730,6 @@ void v34_tx_cc_ac_detected(v34_state_t *s)
             return;
         }
         /*endif*/
-        hdx_rate_step_down(s);
     }
     /*endif*/
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - answering the far end's control channel retrain\n");
@@ -3817,7 +3869,7 @@ static complex_sig_t get_second_alt_baud(v34_state_t *s)
     s->tx.diff = (s->tx.diff + bit) & 3;
     /* V.34/12.4.1.1 and 12.4.2.3: ALT lasts at least 16T. MPh follows once the far end's
        PPh has been seen, and the recipient must start MPh within 120T. */
-    if (++s->tx.tone_duration >= 16)
+    if (++s->tx.tone_duration >= V34_HDX_ALT_SYMBOLS)
     {
         if (s->rx.cc_pph_seen  ||  (s->tx.half_duplex_source != V34_HALF_DUPLEX_SOURCE  &&  s->tx.tone_duration >= 120))
             mp_or_mph_baud_init(s);
@@ -3832,6 +3884,7 @@ static void second_alt_baud_init(v34_state_t *s)
 {
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - second_alt_baud_init()\n");
     s->tx.tone_duration = 0;
+    s->tx.since_pph = 0;
     s->tx.current_modulator = V34_MODULATION_CC;
     s->tx.scramble_reg = 0;
     s->tx.diff = 0;
@@ -3851,9 +3904,10 @@ static complex_sig_t get_first_alt_baud(v34_state_t *s)
     bit = scramble(&s->tx, 0);
     bit = (scramble(&s->tx, 1) << 1) | bit;
     s->tx.diff = (s->tx.diff + bit) & 3;
-    /* V.34/12.6.1.4 and 12.6.2.2: ALT lasts at least 16T, and E follows once the far
-       end's Sh and Sh-bar have been seen. */
-    if (++s->tx.tone_duration >= 16  &&  s->rx.cc_sh_seen)
+    /* V.34/12.6.1.4 and 12.6.2.2: ALT lasts at least 16T and no more than 120T after the
+       far end's Sh and Sh-bar, then E. Send nearly the full 120T, as some machines retrain
+       the control channel after a 16T ALT. */
+    if (++s->tx.tone_duration >= V34_HDX_ALT_SYMBOLS  &&  s->rx.cc_sh_seen)
     {
         e_baud_init(s);
     }
@@ -3906,6 +3960,8 @@ static void sh_baud_init(v34_state_t *s)
     /* V.34/12.6: the start of control channel resynchronisation */
     span_log(&s->logging, SPAN_LOG_FLOW, "Tx - sh_baud_init()\n");
     s->tx.cc_watchdog = 0;
+    /* A resynchronisation: ALT then E, with no MPh */
+    s->tx.mph_sent = false;
     s->tx.lastbit = complex_sig_set(TRAINING_SCALE(TRAINING_AMP), TRAINING_SCALE(0.0f));
     s->tx.tone_duration = 0;
     s->tx.current_modulator = V34_MODULATION_CC;
@@ -4059,12 +4115,16 @@ static int tx_cc_modulation(v34_state_t *s, int16_t amp[], int max_len)
             s->tx.baud_phase -= 40;
             if (!s->tx.duplex)
             {
+                if (s->tx.stage == V34_TX_STAGE_HDX_SECOND_ALT  ||  s->tx.stage == V34_TX_STAGE_HDX_MPH)
+                    s->tx.since_pph++;
+                /*endif*/
                 if (s->tx.stage == V34_TX_STAGE_HDX_CC_DATA  &&  s->rx.mp_seen >= 2)
                 {
                     /* Both ends are on the control channel, so all is well */
                     s->tx.cc_watchdog = 0;
                     s->tx.retrains = 0;
                     s->tx.ac_periods = 0;
+                    s->tx.mph_again = 0;
                 }
                 else if (s->tx.stage >= V34_TX_STAGE_HDX_SH
                          &&

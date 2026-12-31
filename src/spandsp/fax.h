@@ -139,6 +139,13 @@ SPAN_DECLARE(int) fax_restart(fax_state_t *s, bool calling_party);
 SPAN_DECLARE(bool) fax_get_v34_rates(fax_state_t *s, int *data_rate, int *control_rate);
 #define SPANDSP_HAS_V34_RATES 1
 
+/*! Why a V.34 call was ended by this end, if it was.
+    \param s The FAX context.
+    \return "primary_floor" (DCN sent: pages failed at the lowest primary channel rate),
+            "control_channel_lost" (the control channel could not be brought back, so the
+            call was dropped), or NULL. */
+SPAN_DECLARE(const char *) fax_get_v34_end_reason(fax_state_t *s);
+
 /*! Get the size of the fax_state_t as this library was built. A program that allocates
     the structure itself (with SPANDSP_EXPOSE_INTERNAL_STRUCTURES, e.g. FreeSWITCH's
     mod_spandsp) must check this against its own sizeof() before using the library: a

@@ -2896,6 +2896,31 @@ static void process_cc_half_baud(v34_rx_state_t *s, const complexf_t *sample)
             continue;
         }
         /*endif*/
+        if (s->mp_seen == 1  &&  !s->duplex  &&  !s->cc_e_after_sh)
+        {
+            /* ALT is alternating ones and zeros once descrambled. 64 in a row, after the far
+               end's MPh, means it has gone back to ALT to wait for our MPh. Not in a
+               resynchronisation (Sh, then ALT and E, with no MPh), where ALT is normal. */
+            if (((s->bitstream ^ (s->bitstream >> 1)) & 1))
+            {
+                if (++s->alt_run == 64)
+                {
+                    v34_state_t *t;
+
+                    s->alt_run = 0;
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - ALT after the far end's MPh\n");
+                    t = span_container_of(s, v34_state_t, rx);
+                    v34_tx_cc_far_alt_after_mph(t);
+                }
+                /*endif*/
+            }
+            else
+            {
+                s->alt_run = 0;
+            }
+            /*endif*/
+        }
+        /*endif*/
         if (s->mp_seen == 1
             &&
             ((s->bitstream & 0xFFFFF) == 0xFFFFF  ||  (s->cc_e_after_sh  &&  (s->bitstream & 0xFFFFFF) == 0x7E7E7E)))
@@ -3955,6 +3980,35 @@ static void pri_data_start(v34_rx_state_t *s)
     {
         /* V.34/12.4.1.3. Our MPh says how the source must send to us. */
         s->hdx_rate_in_use = v34_choose_hdx_rate(&s->local_mph, &s->mph);
+#if defined(V34_TEST_HOOKS)
+        {
+            /* Offline replay of a recorded call: the recording holds the far end's pages at
+               the rates the recorded receiver asked for, not the rates this one asks for.
+               V34_REPLAY_RATES="8,6,4,..." gives the rate code of each page in turn. */
+            static int replay_page = 0;
+            const char *r;
+            int k;
+
+            if ((r = getenv("V34_REPLAY_RATES")))
+            {
+                for (k = 0;  k < replay_page  &&  r;  k++)
+                {
+                    if ((r = strchr(r, ',')))
+                        r++;
+                    /*endif*/
+                }
+                /*endfor*/
+                if (r  &&  atoi(r) > 0)
+                {
+                    span_log(s->logging, SPAN_LOG_FLOW, "Rx - replay: page %d at the recorded %dbps (this receiver chose %dbps)\n", replay_page, 2400*atoi(r), 2400*s->hdx_rate_in_use);
+                    s->hdx_rate_in_use = atoi(r);
+                }
+                /*endif*/
+                replay_page++;
+            }
+            /*endif*/
+        }
+#endif
         rx_code = 2*s->hdx_rate_in_use - 2;
         v34_mph_to_mp(&s->local_mph, &s->local_mp);
     }
@@ -4119,12 +4173,31 @@ static void pri_timing_page_end(v34_rx_state_t *s)
     if (s->duplex  ||  s->pri_fit_n < 10)
         return;
     /*endif*/
+    if (s->b1_failed)
+    {
+        /* The page did not lock on, so its drift is not the far end's clock */
+        span_log(s->logging, SPAN_LOG_FLOW, "Rx - B1 failed, so this page's drift is not used for the clock offset\n");
+        s->pri_fit_n = 0;
+        return;
+    }
+    /*endif*/
     d = s->pri_fit_n*s->pri_fit_xx - s->pri_fit_x*s->pri_fit_x;
     if (d <= 0.0f)
         return;
     /*endif*/
     /* T/2 taps per 1000 symbols, so per symbol */
     slope = (s->pri_fit_n*s->pri_fit_xy - s->pri_fit_x*s->pri_fit_y)/d/1000.0f;
+    if (s->pri_timing_pages > 0  &&  fabsf(slope*0.5e6f) > 30.0f)
+    {
+        /* Once the offset has been learned, a page that seems to drift by more than 30ppm
+           is far more likely a poor fit (a bad resynchronisation) than the far end's
+           clock moving. Leave the offset as it is. */
+        span_log(s->logging, SPAN_LOG_FLOW, "Rx - equalizer drift %.1fppm over the page is too much to trust. Clock offset stays %.1fppm\n", slope*0.5e6f, s->pri_timing_freq*0.5e6f);
+        s->pri_fit_n = 0;
+        return;
+    }
+    /*endif*/
+    s->pri_timing_pages++;
     /* The equalizer's delay follows the drift closely (85ppm of 100ppm seen on a first
        page, while the equalizer was still settling), so take the drift as seen. Later
        pages close in on the offset. */
@@ -4713,6 +4786,11 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                     /* Pick the data rate from what TRN measured (V.34/12.4.2.3 lets the
                        recipient's MPh set the most the source may send) */
                     n = v34_hdx_rate_from_snr(s->baud_rate, -10.0f*log10f(s->pri_mse/(s->pri_mse_count + 1.0e-10f) + 1.0e-10f));
+                    /* Not below the floor. If the line cannot do that, the pages will fail
+                       at the floor, and the call ends cleanly so the sender redials. */
+                    if (n < v34_hdx_rate_floor(s->baud_rate))
+                        n = v34_hdx_rate_floor(s->baud_rate);
+                    /*endif*/
                     if (s->hdx_rate_limit <= 0  ||  n < s->hdx_rate_limit)
                         s->hdx_rate_limit = n;
                     /*endif*/
@@ -5068,7 +5146,16 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
                            The data's own MSE reads about 1.5dB worse than TRN's on the
                            same line, hence the smaller margin built in here. */
                         n = v34_hdx_rate_from_snr(s->baud_rate, 1.5f - 10.0f*log10f(s->data_mse + 1.0e-10f));
-                        if (n < s->hdx_rate_in_use  &&  (s->hdx_rate_limit <= 0  ||  n < s->hdx_rate_limit))
+                        if (n < v34_hdx_rate_floor(s->baud_rate))
+                            n = v34_hdx_rate_floor(s->baud_rate);
+                        /*endif*/
+                        if (s->b1_failed)
+                        {
+                            /* A failed B1 is a failed resynchronisation, not a sign of the line.
+                               The same rate gets another try. */
+                            span_log(s->logging, SPAN_LOG_FLOW, "Rx - B1 failed, so no rate choice from this page's data\n");
+                        }
+                        else if (n < s->hdx_rate_in_use  &&  (s->hdx_rate_limit <= 0  ||  n < s->hdx_rate_limit))
                         {
                             s->hdx_rate_limit = n;
                             span_log(s->logging, SPAN_LOG_FLOW, "Rx - rate choice from the data: up to %dbps\n", 2400*n);
@@ -5334,12 +5421,17 @@ SPAN_DECLARE(void) v34_put_mapping_frame(v34_rx_state_t *s, int16_t bits[16])
                         s->data_frame = 0;
                         if (s->b1_active)
                         {
+                            /* B1 is known data. More than 1 bit in 10 wrong means the receiver
+                               did not lock on to this page (or the mapping is wrong), whatever
+                               the MSE says. */
+                            s->b1_failed = (s->b1_bits > 0  &&  10*s->b1_errors > s->b1_bits);
                             span_log(s->logging,
                                      SPAN_LOG_FLOW,
-                                     "Rx - B1 received, %d/%d bit errors, MSE %.2fdB\n",
+                                     "Rx - B1 received, %d/%d bit errors, MSE %.2fdB%s\n",
                                      s->b1_errors,
                                      s->b1_bits,
-                                     10.0f*log10f(s->data_mse + 1.0e-10f));
+                                     10.0f*log10f(s->data_mse + 1.0e-10f),
+                                     (s->b1_failed)  ?  " (B1 failed)"  :  "");
                             s->b1_active = false;
                             s->put_bit(s->put_bit_user_data, SIG_STATUS_TRAINING_SUCCEEDED);
                         }

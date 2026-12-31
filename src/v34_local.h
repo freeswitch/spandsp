@@ -43,6 +43,12 @@ void v34_rx_cc_start(v34_rx_state_t *s);
 void v34_tx_cc_pph_detected(v34_state_t *s);
 void v34_tx_cc_sh_detected(v34_state_t *s);
 void v34_tx_cc_ac_detected(v34_state_t *s);
+
+void v34_tx_cc_far_alt_after_mph(v34_state_t *s);
+
+int v34_hdx_rate_floor(int baud_rate);
+
+int v34_hdx_rate_lower(v34_state_t *s, int steps, const char *why);
 void v34_tx_cc_retrain(v34_state_t *s, const char *why);
 void v34_tx_hdx_phase3_restart(v34_state_t *s);
 void v34_tx_hdx_recipient_retry(v34_state_t *s, const char *why);
