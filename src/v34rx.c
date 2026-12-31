@@ -4786,11 +4786,10 @@ static void pri_symbol(v34_rx_state_t *s, const complexf_t *z)
                     /* Pick the data rate from what TRN measured (V.34/12.4.2.3 lets the
                        recipient's MPh set the most the source may send) */
                     n = v34_hdx_rate_from_snr(s->baud_rate, -10.0f*log10f(s->pri_mse/(s->pri_mse_count + 1.0e-10f) + 1.0e-10f));
-                    /* Not below the floor. If the line cannot do that, the pages will fail
-                       at the floor, and the call ends cleanly so the sender redials. */
-                    if (n < v34_hdx_rate_floor(s->baud_rate))
-                        n = v34_hdx_rate_floor(s->baud_rate);
-                    /*endif*/
+                    /* A rate measured from the line is taken as it is, even below the floor.
+                       The floor only stops step-downs from trouble (PPR, retrains): forcing a
+                       measured 4800 up to 7200 gives a B1 that cannot succeed. At or below the
+                       floor, failed bursts end the call cleanly (fax.c v34_pps_policy). */
                     if (s->hdx_rate_limit <= 0  ||  n < s->hdx_rate_limit)
                         s->hdx_rate_limit = n;
                     /*endif*/
@@ -5146,9 +5145,6 @@ static int primary_channel_rx(v34_rx_state_t *s, const int16_t amp[], int len)
                            The data's own MSE reads about 1.5dB worse than TRN's on the
                            same line, hence the smaller margin built in here. */
                         n = v34_hdx_rate_from_snr(s->baud_rate, 1.5f - 10.0f*log10f(s->data_mse + 1.0e-10f));
-                        if (n < v34_hdx_rate_floor(s->baud_rate))
-                            n = v34_hdx_rate_floor(s->baud_rate);
-                        /*endif*/
                         if (s->b1_failed)
                         {
                             /* A failed B1 is a failed resynchronisation, not a sign of the line.
