@@ -145,6 +145,7 @@ SPAN_DECLARE(bool) fax_get_v34_rates(fax_state_t *s, int *data_rate, int *contro
             "control_channel_lost" (the control channel could not be brought back, so the
             call was dropped), or NULL. */
 SPAN_DECLARE(const char *) fax_get_v34_end_reason(fax_state_t *s);
+#define SPANDSP_HAS_V34_END_REASON 1
 
 /*! Get the size of the fax_state_t as this library was built. A program that allocates
     the structure itself (with SPANDSP_EXPOSE_INTERNAL_STRUCTURES, e.g. FreeSWITCH's
